@@ -71,7 +71,8 @@ constexpr int32_t kAll = 0, kFriendly = 1, kPeace = 2, kEnemy = 3, kAllied = 4, 
 }
 namespace filter {  // FilterIndex
 constexpr int32_t kAll = 0, kType = 1, kBaseType = 2, kNotMe = 3, kNotUnderAttack = 8, kCombat = 9, kTarget = 11,
-                  kNotBusy = 12, kDomain = 13, kNotDomain = 14;
+                  kNotBusy = 12, kDomain = 13, kNotDomain = 14, kSpellTarget = 20, kCanGarrison = 21,
+                  kGovHero = 23;
 }
 bool ai_has_market(const Game& g, int32_t who);  // LeaderData::has_market @6d5410
 // ObjectsData::find_city @65ba90 (any leader passing the search relation; 0x200 = same region).
@@ -82,6 +83,10 @@ int32_t objects_find_city(const Game& g, int32_t x, int32_t y, int32_t search, i
 int32_t objects_find_unit(const Game& g, int32_t x, int32_t y, int32_t search, int32_t who, int32_t radius,
                           int32_t flags, int32_t filter, int32_t f1, int32_t f2, int32_t filter2, int32_t f3,
                           int32_t f4);
+// ObjectsData::find @65c6b0: units and buildings (valid, any placement); radius >= 0 under 10 wcoord circles walks
+// the wcoord lists, else every object. first: stop at the first match. The match's leader is g.find_who.
+int32_t objects_find(const Game& g, int32_t x, int32_t y, int32_t search, int32_t who, int32_t radius, int32_t filter,
+                     int32_t f1, int32_t f2, bool first = false);
 // ObjectsData::find_building @65d260.
 int32_t objects_find_building(const Game& g, int32_t x, int32_t y, int32_t search, int32_t who, int32_t radius,
                               int32_t flags, int32_t filter, int32_t f1, int32_t f2);
@@ -144,6 +149,7 @@ void armies_emergency(Game& g, int32_t who);        // @6f3250
 void armies_diplo_change(Game& g, int32_t who);     // @6f30f0
 int32_t unit_add_to_army(Game& g, Unit& u);         // Unit::add_to_army @5f7740
 int32_t object_get_army(const Game& g, const Unit& u);  // Object::get_army @649d70
+void army_add_unit(Game& g, int32_t who, int32_t army, int32_t o);  // Army::add_unit @6f9f40
 void army_charge(Game& g, Army& a, int32_t o, int32_t w);  // Army::charge @6f9a90
 void army_stop(Game& g, Army& a);                     // Army::stop @6f9180
 void armies_leader_defeated(Game& g, int32_t who);    // Armies::leader_defeated @6f2f90
@@ -158,6 +164,7 @@ void calc_danger(Game& g);  // GameDaemon::calc_danger @732d10 (World.danger, ev
 // The AI branches of Unit::think after the economy part (ai-spec 12.6 steps 12-16).
 void think_ai(Game& g, Unit& u, bool tick);
 int32_t think_scout(Game& g, Unit& u, int32_t region_mode);  // Unit::think_scout @5f6010
+int32_t think_spellcaster(Game& g, Unit& u);                // Unit::think_spellcaster @5f27a0
 void explore_goody(Game& g, Unit& u);  // Unit::explore_goody @5f9780 (G1 draws)
 int32_t ai_find_goody_box(Game& g, Unit& u);  // Unit::find_goody_box @5f2540
 

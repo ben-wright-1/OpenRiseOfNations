@@ -1,4 +1,16 @@
 #include "sim/commands.hpp"
+#include "sim/ai.hpp"
+#include "sim/alarm.hpp"
+#include "sim/guard.hpp"
+#include "sim/transport.hpp"
+#include "sim/patrol.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include "sim/spells.hpp"
+#include "sim/air.hpp"
+#include "sim/garrison.hpp"
+#include "sim/capture.hpp"
 
 #include "sim/combat.hpp"
 #include "sim/economy.hpp"
@@ -93,6 +105,27 @@ void CommandPackage::process(Game& g, const Command& c, int32_t play, int32_t pl
 	case Verb::Build:
 		if (group >= 0) group_action_build(g, g.groups.g[size_t(group)], c.x, c.y, c.type, QueuePos(c.queued));  // @948110
 		return;
+	case Verb::Patrol:
+		if (group >= 0) group_action_patrol(g, g.groups.g[size_t(group)], c.x, c.y, QueuePos(c.queued));  // @949380
+		return;
+	case Verb::AttackGround:
+		if (group >= 0) group_action_attack_ground(g, g.groups.g[size_t(group)], c.x, c.y, QueuePos(c.queued));  // @9494a0
+		return;
+	case Verb::Follow:
+		if (group >= 0) group_action_follow(g, g.groups.g[size_t(group)], c.ox, c.whom, QueuePos(c.queued));  // @9479c0
+		return;
+	case Verb::Guard:
+		if (group >= 0) group_action_guard(g, g.groups.g[size_t(group)], c.ox, c.whom, QueuePos(c.queued), 0);  // @9478a0
+		return;
+	case Verb::Alarm:
+		if (group >= 0) group_action_alarm(g, g.groups.g[size_t(group)]);  // process_alarm @947ef0
+		return;
+	case Verb::SetTransport:
+		if (group >= 0) group_action_set_transport(g, g.groups.g[size_t(group)], c.set);  // process_set_transport @948f60
+		return;
+	case Verb::UnitMask:
+		if (group >= 0) group_action_unitmask(g, g.groups.g[size_t(group)], uint32_t(c.mask), c.set);  // @947790
+		return;
 	case Verb::BuildMask:
 		if (group >= 0) group_action_buildmask(g, g.groups.g[size_t(group)], c.mask, c.set);  // @947680
 		return;
@@ -102,6 +135,42 @@ void CommandPackage::process(Game& g, const Command& c, int32_t play, int32_t pl
 		Group& gr = g.groups.g[size_t(group)];
 		const Object* t = c.ox >= 0 ? g.object(gr.who, c.ox) : nullptr;
 		if (c.ox < 0 || (t && t->alive())) group_action_gather(g, gr, c.ox, QueuePos(c.queued));
+		return;
+	}
+	case Verb::Garrison: {
+		// process_garrison @948760: whom < 0, ox < 0, or objects[whom][ox] valid -> Group::action_garrison.
+		if (group < 0) return;
+		const Object* t = (c.whom >= 0 && c.ox >= 0) ? g.object(c.whom, c.ox) : nullptr;
+		if (c.whom < 0 || c.ox < 0 || (t && t->alive())) group_action_garrison(g, g.groups.g[size_t(group)], c.ox, c.whom, QueuePos(c.queued));
+		return;
+	}
+	case Verb::LaunchPatrol:
+		// process_launch_patrol @949230 -> Group::action_launch_patrol.
+		if (group >= 0) group_action_launch_patrol(g, g.groups.g[size_t(group)], c.x, c.y, QueuePos(c.queued));
+		return;
+	case Verb::Flight:
+		// process_flight @947db0 -> Group::action_flight.
+		if (group >= 0) group_action_flight(g, g.groups.g[size_t(group)], c.ox, c.whom);
+		return;
+	case Verb::Spell: {
+		// process_spell @948340: whom < 0, ox < 0, or objects[whom][ox] valid -> Group::action_spell.
+		if (group < 0) return;
+		const Object* t = (c.whom >= 0 && c.ox >= 0) ? g.object(c.whom, c.ox) : nullptr;
+		if (c.whom < 0 || c.ox < 0 || (t && t->alive()))
+			group_action_spell(g, g.groups.g[size_t(group)], c.type, c.ox, c.whom, c.x, c.y);
+		return;
+	}
+	case Verb::StopSpell:
+		if (group >= 0) group_action_stop_spell(g, g.groups.g[size_t(group)]);  // process_stop_spell @947cc0
+		return;
+	case Verb::EjectAll:
+		// process_eject_all @947fe0 (back_to_work in `all`, eject_o / eject_who in ox / whom).
+		if (group >= 0) group_action_eject_all(g, g.groups.g[size_t(group)], c.all, c.who, c.ox, c.whom);
+		return;
+	case Verb::ComeOut: {
+		// process_come_out @9465d0: the unit is valid and its uid matches.
+		Unit* u = (c.who >= 0 && c.who < kNumLeaders && c.ox >= 0) ? g.unit(c.who, c.ox) : nullptr;
+		if (u && u->alive() && u->uid == c.uid) unit_action_come_out(g, *u);
 		return;
 	}
 	case Verb::CityGather:
@@ -128,6 +197,18 @@ void CommandPackage::process(Game& g, const Command& c, int32_t play, int32_t pl
 	case Verb::DemandTribute:
 		action_offer(g, c.who, c.whom, c.good, -c.amount);  // process_demand_tribute @946c50
 		return;
+	case Verb::Treaty:
+		if (c.who >= 0 && c.who < 8 && c.whom >= 0 && c.whom < 8) leader_action_treaty(g, c.who, c.whom, c.good);  // process_treaty @9473c0
+		return;
+	case Verb::Declare:
+		if (c.who >= 0 && c.who < 8 && c.whom >= 0 && c.whom < 8) leader_action_declare(g, c.who, c.whom, c.good, 0, 0);  // process_declare @9472b0
+		return;
+	case Verb::ProposeAttack:  // process_propose_attack -> Leader::action_attack
+		if (c.who >= 0 && c.who < 8 && c.whom >= 0 && c.whom < 8 && c.good >= -1 && c.good < 8) leader_action_attack(g, c.who, c.whom, c.good, c.amount);
+		return;
+	case Verb::ClearAll:
+		if (c.who >= 0 && c.who < 8 && c.whom >= 0 && c.whom < 8) leader_action_clear_all(g, c.who, c.whom);  // process_clear_all @9470b0
+		return;
 	case Verb::ClearTributes:
 		action_clear_tributes(g, c.who, c.whom);  // @9471b0
 		return;
@@ -148,6 +229,22 @@ void CommandPackage::process(Game& g, const Command& c, int32_t play, int32_t pl
 			l.opt_buildings = c.buildings;
 			l.options_flags = c.option_flags;
 		}
+		return;
+	case Verb::Ping: {
+		GameEvent e;
+		e.frame = g.frame, e.kind = 40, e.who = play_who, e.x = c.x, e.y = c.y;
+		g.events.push_back(e);
+		return;
+	}
+	case Verb::Chat: {
+		GameEvent e;
+		e.frame = g.frame, e.kind = 41, e.who = play_who, e.value = c.num, e.o = c.mask, e.text = c.text;
+		g.events.push_back(e);
+		return;
+	}
+	case Verb::Resign:
+		// Player::resign: flags |= 0x40, leave_game(6) -> Leader::defeat(6).
+		if (c.who >= 0 && c.who < kNumLeaders && c.who == play_who) leader_defeat(g, c.who, 6, -1, 0);
 		return;
 	case Verb::Unqueue: {
 		// process_unqueue @9466f0: object (who, o) alive with the matching uid; buildings -> Build::action_unqueue.
@@ -179,7 +276,7 @@ bool CommandManager::issue_group(const Game& g, const std::vector<int32_t>& objs
 	Command c;
 	c.verb = Verb::Group;
 	c.who = who;
-	if (!(who == last_sent_who_ && keep == last_sent_ && uids == last_sent_uids_)) c.objects = keep;  // else num = 0
+	if (!repeat_groups || !(who == last_sent_who_ && keep == last_sent_ && uids == last_sent_uids_)) c.objects = keep;  // else num = 0
 	last_sent_who_ = who;
 	last_sent_ = keep;
 	last_sent_uids_ = uids;
@@ -188,7 +285,8 @@ bool CommandManager::issue_group(const Game& g, const std::vector<int32_t>& objs
 }
 
 bool CommandManager::issue_move_to(const Game& g, const std::vector<int32_t>& objs, int32_t x, int32_t y, QueuePos q,
-                                   int32_t form, bool set_angle, uint32_t angle, int32_t orders, int32_t width) {
+                                   int32_t form, bool set_angle, uint32_t angle, int32_t orders, int32_t width,
+                                   bool disembark) {
 	if (!issue_group(g, objs)) return false;
 	Command c;
 	c.verb = Verb::MoveTo;
@@ -200,7 +298,7 @@ bool CommandManager::issue_move_to(const Game& g, const std::vector<int32_t>& ob
 	c.queued = int8_t(q);
 	c.form = int8_t(form);
 	c.width = int8_t(width);
-	c.disembark = 0;
+	c.disembark = disembark ? 1 : 0;
 	local_.push_back(c);
 	return true;
 }
@@ -317,6 +415,70 @@ bool CommandManager::issue_buildmask(const Game& g, const std::vector<int32_t>& 
 	return true;
 }
 
+bool CommandManager::issue_patrol(const Game& g, const std::vector<int32_t>& objs, int32_t x, int32_t y, QueuePos q) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::Patrol;
+	c.x = x, c.y = y, c.queued = int8_t(q);
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_attack_ground(const Game& g, const std::vector<int32_t>& objs, int32_t x, int32_t y,
+                                         QueuePos q) {
+	if (!issue_group(g, objs)) return false;  // @9417a0
+	Command c;
+	c.verb = Verb::AttackGround;
+	c.x = x, c.y = y, c.queued = int8_t(q);
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_follow(const Game& g, const std::vector<int32_t>& objs, int32_t ox, int32_t whom, QueuePos q) {
+	if (!issue_group(g, objs)) return false;  // @941e70
+	Command c;
+	c.verb = Verb::Follow;
+	c.ox = ox, c.whom = whom, c.queued = int8_t(q);
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_guard(const Game& g, const std::vector<int32_t>& objs, int32_t ox, int32_t whom, QueuePos q) {
+	if (!issue_group(g, objs)) return false;  // @941ed0
+	Command c;
+	c.verb = Verb::Guard;
+	c.ox = ox, c.whom = whom, c.queued = int8_t(q);
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_alarm(const Game& g, const std::vector<int32_t>& objs) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::Alarm;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_set_transport(const Game& g, const std::vector<int32_t>& objs, bool flag) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::SetTransport;
+	c.set = flag ? 1 : 0;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_unitmask(const Game& g, const std::vector<int32_t>& objs, int32_t mask, bool set) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::UnitMask;
+	c.mask = mask;
+	c.set = set ? 1 : 0;
+	local_.push_back(c);
+	return true;
+}
+
 bool CommandManager::issue_unqueue(const Game& g, int32_t o, int32_t index) {
 	const Object* ob = g.object(play_who, o);
 	if (!ob || !ob->alive()) return false;
@@ -326,6 +488,84 @@ bool CommandManager::issue_unqueue(const Game& g, int32_t o, int32_t index) {
 	c.ox = o;
 	c.num = index;
 	c.uid = ob->uid;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_garrison(const Game& g, const std::vector<int32_t>& objs, int32_t ox, int32_t whom, QueuePos q) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::Garrison;
+	c.ox = ox;
+	c.whom = whom;
+	c.queued = int8_t(q);
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_launch_patrol(const Game& g, const std::vector<int32_t>& objs, int32_t x, int32_t y) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::LaunchPatrol;
+	c.x = x;
+	c.y = y;
+	c.queued = int8_t(kQueueNew);
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_flight(const Game& g, const std::vector<int32_t>& objs, int32_t ox, int32_t whom) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::Flight;
+	c.ox = ox;
+	c.whom = whom;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_spell(const Game& g, const std::vector<int32_t>& objs, int32_t type, int32_t ox,
+                                  int32_t whom, int32_t x, int32_t y) {
+	if (!issue_group(g, objs)) return false;
+	Command c;
+	c.verb = Verb::Spell;
+	c.type = type;
+	c.ox = ox;
+	c.whom = whom;
+	c.x = x;
+	c.y = y;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_stop_spell(const Game& g, const std::vector<int32_t>& objs) {
+	if (!issue_group(g, objs)) return false;  // CommandManager::issue_stop_spell @941e30: no payload
+	Command c;
+	c.verb = Verb::StopSpell;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_eject_all(const Game& g, const std::vector<int32_t>& buildings, bool back_to_work) {
+	if (!issue_group(g, buildings)) return false;
+	Command c;
+	c.verb = Verb::EjectAll;
+	c.all = back_to_work ? 1 : 0;
+	c.who = play_who;
+	c.ox = -1;
+	c.whom = -1;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_come_out(const Game& g, int32_t o) {
+	const Unit* u = g.unit(play_who, o);
+	if (!u || !u->alive()) return false;
+	Command c;
+	c.verb = Verb::ComeOut;
+	c.who = play_who;
+	c.ox = o;
+	c.uid = u->uid;
 	local_.push_back(c);
 	return true;
 }
@@ -404,6 +644,36 @@ bool CommandManager::issue_clear_tributes(int32_t whom) {
 	return true;
 }
 
+bool CommandManager::issue_treaty(int32_t whom, int32_t treaty, bool declare) {
+	Command c;
+	c.verb = declare ? Verb::Declare : Verb::Treaty;
+	c.who = play_who;
+	c.whom = whom;
+	c.good = treaty;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_propose_attack(int32_t whom, int32_t whose, int32_t onoff) {
+	Command c;
+	c.verb = Verb::ProposeAttack;
+	c.who = play_who;
+	c.whom = whom;
+	c.good = whose;
+	c.amount = onoff;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_clear_all(int32_t whom) {
+	Command c;
+	c.verb = Verb::ClearAll;
+	c.who = play_who;
+	c.whom = whom;
+	local_.push_back(c);
+	return true;
+}
+
 bool CommandManager::issue_respond(int32_t whom, bool accept) {
 	Command c;
 	c.verb = accept ? Verb::Accept : Verb::Reject;
@@ -425,12 +695,57 @@ bool CommandManager::issue_leader_options(int32_t peasants, int32_t peasants_wai
 	return true;
 }
 
+bool CommandManager::issue_ping(int32_t x, int32_t y) {
+	Command c;
+	c.verb = Verb::Ping;
+	c.x = x, c.y = y;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_chat(const std::string& text, int32_t audience) {
+	// issue_chat @942b10: trimmed, nothing sent when empty.
+	const size_t a = text.find_first_not_of(' '), b = text.find_last_not_of(' ');
+	if (a == std::string::npos) return false;
+	Command c;
+	c.verb = Verb::Chat;
+	c.text = text.substr(a, b - a + 1).substr(0, 255);
+	c.num = audience;
+	local_.push_back(c);
+	return true;
+}
+
+bool CommandManager::issue_resign() {
+	Command c;
+	c.verb = Verb::Resign;
+	c.who = play_who;
+	local_.push_back(c);
+	return true;
+}
+
+void CommandManager::execute(Game& g, int32_t seat, const std::vector<Command>& cmds) {
+	for (const Command& c : cmds) {
+		recorded.push_back({g.frame, c, seat, seat});
+		package_.process(g, c, seat, seat);
+	}
+}
+
 void CommandManager::process_turn(Game& g) {
+	if (sink) {
+		if (!local_.empty()) sink(play, std::move(local_));
+		local_.clear();
+		return;
+	}
 	for (const Command& c : local_) {
-		recorded.push_back({g.frame, c});
+		recorded.push_back({g.frame, c, play, play_who});
 		package_.process(g, c, play, play_who);
 	}
 	local_.clear();
+}
+
+void CommandManager::replay(Game& g, const Record& r) {
+	recorded.push_back({g.frame, r.cmd, r.play, r.play_who});
+	package_.process(g, r.cmd, r.play, r.play_who);
 }
 
 }  // namespace ron::sim

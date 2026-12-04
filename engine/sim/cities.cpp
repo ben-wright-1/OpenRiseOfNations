@@ -3,10 +3,12 @@
 // ownership test.
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 #include "sim/ai.hpp"
 #include "sim/capture.hpp"
 #include "sim/combat.hpp"
+#include "sim/heroes.hpp"
 #include "sim/fog.hpp"
 #include "sim/production_internal.hpp"
 #include "sim/territory.hpp"
@@ -221,14 +223,27 @@ bool city_ready_to_upgrade(const Game& g, int32_t who, int32_t c) {  // CityData
 	return t >= 0 && type_avail(g, who, t, 1) != 0 && city_can_upgrade(g, who, c, t);
 }
 
-// City::generate_name @735c90: the city-name counter update (the chosen string is file-only). TODO: the number of
-// names in the tribe's <CITIES> list (counters beyond it fall back to "<tribe> City N" without the owner fix-up).
-void generate_name_counter(Game& g, int32_t who, const Build& cb) {
-	if (type_is(*cb.ptype, ptype::kForbiddenCity)) return;
-	if (g.ctw && !(LD(g, who).tribe >= 0 && size_t(LD(g, who).tribe) < g.rules->tribes.size() &&
-	               g.rules->tribes[size_t(LD(g, who).tribe)].barbarian != 0))
-		return;  // conquest names
+// City::generate_name @735c90: the name of a new city. The Forbidden City takes its type name; a CTW conquest name
+// otherwise (non-barbarian CTW nations: TODO(ctw) ConquestGame::get_city_name, the name stays empty); else the next
+// entry of the nation's <CITIES> list. The counter (Leader +0x40c) is shared by the leaders of one nation: the one
+// with the highest count advances. The first city of each such leader takes the entry after its rank among them;
+// later ones walk a 0x170 LFSR from (tribe + World.seed) to spread over the rest. Past the list: "<nation> <n>".
+void generate_name(Game& g, int32_t who, const Build& cb, City& ct) {
+	if (type_is(*cb.ptype, ptype::kForbiddenCity)) {
+		ct.name = to_utf8(cb.ptype->display_name);
+		return;
+	}
 	const int32_t tribe = LD(g, who).tribe;
+	const bool tribe_ok = tribe >= 0 && size_t(tribe) < g.rules->tribes.size();
+	if (g.ctw && !(tribe_ok && g.rules->tribes[size_t(tribe)].barbarian != 0)) return;  // conquest names
+	if (!tribe_ok) return;
+	const Tribe& T = g.rules->tribes[size_t(tribe)];
+	const std::string nation = to_utf8(T.name);
+	const int32_t count = int32_t(T.cities.size());
+	if (count == 0) {
+		ct.name = nation;
+		return;
+	}
 	int32_t best = -1, mx = -1;
 	for (int32_t i = 0; i < 8; i++) {
 		if (LD(g, i).tribe != tribe) continue;
@@ -241,7 +256,32 @@ void generate_name_counter(Game& g, int32_t who, const Build& cb) {
 	const int32_t old = LD(g, who).city_name;
 	const int32_t target = mx > 0 ? best : who;
 	const int32_t n = ++LD(g, target).city_name;
-	if ((n < 2 || old == 0) && LD(g, who).city_name == 0) LD(g, who).city_name = 1;
+	if (n >= count) {
+		ct.name = nation + " " + std::to_string(n + 1);
+		return;
+	}
+	int32_t idx = 0, limit = count;
+	if (n < 2 || old == 0) {
+		for (int32_t i = 0; i < who; i++) idx += LD(g, i).tribe == tribe ? 1 : 0;
+		idx++;
+		if (LD(g, who).city_name == 0) LD(g, who).city_name = 1;
+	} else {
+		int32_t same = 0;
+		for (int32_t i = 0; i < 8; i++) same += LD(g, i).tribe == tribe ? 1 : 0;
+		const int32_t m = count - same + 1;
+		uint32_t v = uint32_t((tribe + g.world_seed) % m + 1);
+		int32_t k = 1;
+		for (int guard = 0; guard < 100000; guard++) {
+			if (v & 1) v ^= 0x170;
+			v = uint32_t(int32_t(v) >> 1);
+			if (int32_t(v) >= m) continue;
+			if (++k == n) break;
+		}
+		idx = int32_t(v) + same;
+		limit = count;
+	}
+	if (limit < idx) ct.name = nation + " " + std::to_string(idx + 1);
+	else ct.name = to_utf8(T.cities[size_t(idx - 1)]);
 }
 
 void city_fix_world_vals(Game& g, int32_t who, const City& ct) {
@@ -308,7 +348,7 @@ int32_t cities_init_city(Game& g, int32_t who, int32_t o, bool loading, bool cap
 	calc_pop_cap(g, who);
 	for (int32_t r = 0; r < 64; r++) g.regions.r[size_t(r)].borders = 0;
 	if (capital) ct.city_flags |= cityflag::kCapital | cityflag::kOriginalCapital;
-	if (!loading) generate_name_counter(g, who, b);
+	if (!loading) generate_name(g, who, b, ct);
 	ct.vans.clear();
 	city_fix_world_vals(g, who, ct);
 	return idx;
@@ -501,6 +541,9 @@ void city_check_upgrade(Game& g, int32_t who, int32_t c) {
 	if (reg < 64) LD(g, who).reg_pop[size_t(reg)] = int16_t(LD(g, who).reg_pop[size_t(reg)] + d);
 	calc_pop_cap(g, who);
 	regions_fix_all_borders(g);
+	GameEvent e;  // "$PARIS0 is now a $LARGECITY1." (presentation)
+	e.frame = g.frame, e.kind = 17, e.who = who, e.value = c, e.o = cb->type, e.x = cb->x, e.y = cb->y;
+	g.events.push_back(e);
 }
 
 void city_assimilate(Game& g, int32_t who, int32_t c) {
@@ -508,6 +551,11 @@ void city_assimilate(Game& g, int32_t who, int32_t c) {
 	ct.city_flags &= uint16_t(~cityflag::kGotCaptured);
 	if (ct.race == who) return;
 	ct.race = int8_t(who);
+	{
+		GameEvent e;  // "City of X assimilated!" (presentation)
+		e.frame = g.frame, e.kind = 16, e.who = who, e.value = c, e.x = ct.x, e.y = ct.y;
+		g.events.push_back(e);
+	}
 	const int32_t wx = wcoord_of(ct.x), wy = wcoord_of(ct.y);
 	if (g.world.in_w(wx, wy) && g.world.w(wx, wy).region < 64) regions_fix_all_borders(g);
 	Build* cb = g.build(who, ct.o);
@@ -521,7 +569,14 @@ void city_assimilate(Game& g, int32_t who, int32_t c) {
 			build_new_library(g, *b);
 			b->flags |= objflag::kActive;
 		}
-		// TODO(gov heroes): an active SENATE respawns the government hero as in Build::activate.
+		// An active SENATE trains the government hero as in Build::activate.
+		if ((b->flags & objflag::kActive) && type_is(*b->ptype, ptype::kSenate)) {
+			const Leader& l = LD(g, who);
+			if (l.gov_hero_frame >= 0 && find_gov_hero(g, b->x, b->y, who) < 0 && l.gov_hero_frame <= g.frame) {
+				const int32_t h = get_gov_hero(g, who);
+				if (h >= 0) build_train(g, *b, h);
+			}
+		}
 	}
 }
 

@@ -154,6 +154,13 @@ uint32_t update_construct_time(const Game& g, int32_t who, int32_t t);
 int32_t construct_time(const Game& g, const Build& b, int32_t all);
 // The producer test of get_cost / train_time: BuildData::is_unassimilated @62d470.
 bool is_unassimilated(const Game& g, const Build& b);
+// IFaceOptions::options_disabled @00817990 / IFaceLibrary::options_disabled @00806b50, building half: 1 captured and
+// assimilating, 5 needs a nearby city (no city, outside scenarios), else 0. For code 1 of a city building (flag 0x20),
+// `frames_left` gets the frames until assimilation (else -1). Codes 2..4 are dead
+// in the binary: only objects whose vslot 8 is non-null (Build) pass the first test, and their get_wallc (vslot 0x3c)
+// returns the Build itself, whose vtable is Build's, so the vslot 0x60 state is always read as 0 (Unit and Wall vslot 8
+// return 0; checked against the vtables @b417d0 / @b42174 / @b42cf8).
+int build_options_disabled(const Game& g, const Build& b, int32_t* frames_left);
 
 // ---------------------------------------------------------------- build.cpp: buildings (production-spec 3.3, 4, 5)
 
@@ -219,6 +226,8 @@ void group_action_build(Game& g, Group& gr, int32_t x, int32_t y, int32_t type, 
 void group_action_swarm_around(Game& g, Group& gr, int32_t ox, int32_t whom, QueuePos q, int32_t order, bool expl);
 // Unit::add_build_order @5e5210 / add_repair_order @5e4ff0.
 Order* add_build_order(Game& g, Unit& u, int32_t ox, int32_t whom, QueuePos q, bool expl);
+// UnitData::is_busy @60a370 (construct.cpp; always false until packing / garrison entry are simulated).
+bool unit_is_busy(const Unit& u);
 Order* add_repair_order(Game& g, Unit& u, int32_t ox, int32_t whom, QueuePos q, bool expl);
 // Unit::do_build @5eebf0 (BUILD_AT handler) and Unit::do_repair @5ee420 (REPAIR handler); return do_job's value.
 int32_t do_build(Game& g, Unit& u, Order& o);

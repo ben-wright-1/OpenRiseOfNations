@@ -1,0 +1,764 @@
+# OpenRiseOfNations : suivi unique du portage
+
+> **Règle : ce fichier est le seul document de suivi.** Chaque action (fonctionnalité, correctif, test, décision,
+> simplification) doit y être notée et mise à jour dans la même session, dans la section concernée et dans le
+> journal en bas. Les specs techniques restent dans `docs/*-spec.md` ; ici on note l'état, pas le détail.
+> (`docs/STATUS.md` a été fusionné ici le 2026-12-01.)
+
+Dernière mise à jour : 2026-12-03. Branche du fork : `VHSMODDING/OpenRiseOfNations` → `lan-multiplayer-skirmish-setup`.
+Dernier commit poussé : `b5c476d` (PR #1, VHSMODDING/OpenRiseOfNations). Depuis : carte de commandes, alarmes, infobulles, territoire sur la minicarte, marché (non commités).
+
+## Objectif
+
+OpenRiseOfNations jouable sur macOS (app Metal + build SDL2/OpenGL) et Windows (.exe SDL2/OpenGL, cross-compilé
+MinGW), avec des parties LAN crossplay Mac ↔ Windows. Pas de compatibilité réseau avec le jeu original.
+
+## Socle hérité (ex-STATUS.md, état au 2026-10-13)
+
+- **Phase 1, rendu du champ de bataille : fait.** `ronmap` rend tout scénario en Metal (terrain, eau, rivières,
+  montagnes, forêts, bâtiments / unités, éclairage, HDR, bloom), sélection d'unités.
+- **Phase 2, fondations de la simulation : fait.** Règles (`engine/sim/rules*`, identiques au bloc de règles du
+  replay), grille du monde (`ron-world` = `worlddump.mjs` sur les 156 scénarios), specs replay / état / sauvegarde /
+  boucle de frame / ordres / déplacement.
+- **Phase 3, simulation : en cours.** Boucle de frame, unités, ordres, PathFinder, formations, brouillard, combat
+  (étapes 1-6), production (étapes 1-11), économie (étapes 1-13), BigHugeScript (compilateur + VM, 472/813 builtins),
+  IA adverse (ai-spec étapes 1-11), capture / élimination / victoire. Détails et stubs : `docs/sim-implementation.md`.
+- HUD (`ui-port.md`) : barre, ressources, sélection, carte de commandes, minicarte, curseurs ; UI des scripts et
+  audio (AVFoundation) ; menu principal avec l'art du jeu.
+- Méthode : l'ingénierie inverse produit une spec dans `docs/` (fonctions/adresses citées, pas de code décompilé
+  commité) + un outil JS de référence dans `re/tools/` ; le C++ est vérifié octet par octet contre ces références.
+- Recherché : des sauvegardes / replays du jeu original (oracle de fidélité, voir `replay-spec.md`).
+
+## Fait (portage Mac / Windows / LAN)
+
+### Plateformes et builds
+- `build-mac.sh` (app Metal `ronmap`, outils), `package-mac.sh` (→ `build/OpenRiseOfNations.app` universelle + `.dmg`).
+- `build-sdl.sh` (Mac SDL) et `build-sdl.sh windows` (`WIN_DEPS=…/deps-win`, → `build/windows/`, libs statiques).
+- Port SDL2 + OpenGL 3.3 (`platform/gl`, `platform/sdl`, `apps/sdl`), rendu identique au Metal.
+- Polices : repli sur les polices système quand celles du jeu manquent.
+- Workflow GitHub Actions.
+
+### Réseau LAN (`engine/net/`)
+- Lockstep déterministe, l'hôte relaie, checksum à chaque frame, protocole v5 (setup joueurs + couleurs, options,
+  empreinte des mods).
+- `-ffp-contract=off` partout ; maths déterministes dans le générateur de cartes.
+- Vérifié : arm64 hôte ↔ x86_64 client (Rosetta) synchronisés (Europe 3000 frames, carte aléatoire 2000 frames).
+- Pas encore testé sur un vrai PC Windows.
+
+### Menus
+- Écran de configuration de partie comme l'original (Joueur / Nation / Couleur / Difficulté / Équipe + options) en solo
+  et en LAN, Mac Metal et SDL (`apps/shared/setup_screen.hpp`).
+- Gestionnaire de mods (cases à cocher du jeu, contrôle de compatibilité, choix du dossier Workshop).
+- Les joueurs non humains passent à l'IA du jeu (port de l'IA originale).
+
+### Générateur de cartes aléatoires (`engine/mapgen/`)
+- Notre propre générateur avec les assets du jeu (mapstyles, tilesets, eau, ressources).
+- Résultat identique au bit près entre architectures.
+- **Corrigé le 2026-12-01** (artefacts en marches d'escalier) : les rivages étaient encodés en `land 3`, ce que le jeu
+  n'utilise jamais. Maintenant c'est de la terre normale avec le drapeau côte et le sous-type `COAST_BASE` du tileset ;
+  le demi-eau porte les drapeaux 0x88, et les drapeaux par case (chunk 99 : WATER/COASTAL/OCEAN) sont remplis, si bien
+  que la surface de l'eau couvre aussi le plateau peu profond.
+
+### Simulation
+- Soins et attrition (`sim/attrition.*`, `process_healing`).
+- Garnisons (`sim/garrison.*`) : entrer, sortir, tout éjecter, flèches ; commandes + UI.
+- Transports : les unités terrestres embarquent, traversent l'eau et débarquent (propagation du flag de chemin 4 à
+  chaque arrivée sur un point, comme `Unit::do_move`). Déterminisme vérifié (Europe 6000 frames, arm64 = x86_64).
+  Transformation en barge (`sim/transport.*`, sort 0x28a, cast_transport / eject_contents) : la barge reprend ordres
+  et chemin, l'unité ressort à terre avec eux ; la sélection suit l'unité dans la barge et au débarquement.
+
+### Aviation (`sim/air.*`, 2026-12-01)
+- Bases : aérodromes (10 avions), porte-avions (7, pas de bombardiers), silos (missiles) ; les avions produits restent
+  dans la base.
+- Ordres : patrouille aérienne (LAUNCH_PATROL, opcode 11 : décollage, orbite, engagement des ennemis dans le rayon de
+  réponse, avions en priorité), frappe aérienne / changement de base / rappel (FLIGHT, opcode 28).
+- Carburant = mana du type (`Unit::process` : +1 par image en vol ; dans la base, plein par AIR_UNIT_MANA_RECHARGE et
+  soin tous les AIRCRAFT_HEAL_RATE[niveau] images, 2/3 pour les bombardiers). À sec : retour (`check_fuel`) vers la
+  base d'origine ou la plus proche, approche alignée sur la piste (bâtiments : par le sud dans la moitié nord de la
+  carte ; porte-avions : leur cap), atterrissage (`land_plane`) ; sans base, l'avion est perdu (3689).
+- Vol (`Unit::do_air_physics` complet, 2026-12-03) : altitude de croisière tirée toutes les 8 images ((13..19) × 100,
+  1600 pour les bombardiers) ; `bank_aircraft` (roulis = part de la vitesse de virage × 55 × 0,33, 10°/image, à plat
+  sous 200 au-dessus du sol, virage = `air_turn_speed` du roulis, ralenti à 3/4 en retour incliné) ; `pitch_aircraft`
+  (tangage ±2°/image jusqu'à 40, montée = tangage × 25 / 20, chasseurs étagés au-dessus / au-dessous de leur cible
+  aérienne, piqué à mi-altitude sur une cible au sol, plané d'approche, vitesse réduite en montée raide et divisée par
+  2 dans les 0x600 finaux) ; passe de mitraillage (cible trop proche pour tourner : tout droit puis demi-tour) ;
+  évitement du bord de carte ; cercle de combat tournoyant (`dogfight`).
+- Patrouille (`do_air_patrol`) : points de passage (relatifs au porte-avions d'origine), orbite du dernier, l'ordre
+  suivant de la file prend le relais ; toutes les 16 images cible près du dernier point (avions en chemin, le reste
+  une fois arrivé) → STRAFE en tête ; toutes les 32 images bâtiment ennemi vu au point courant → STRAFE. STRAFE
+  (`do_strafe`) : anticipation d'un avion à plus de 0xc00, cible perdue → retour à la patrouille ou à la base ; STRAFE
+  sans cible = rappel / changement de base (vide la file à l'atterrissage).
+- File de lancement (`Object::do_launch`, FRAMES_BETWEEN_LAUNCHES = 15 lu dans .data) : les ordres donnés à des avions
+  dans une base y attendent ; un avion plein part toutes les 15 images (changement de base vers une base pleine →
+  patrouille au-dessus ; STRAFE sans cible ni point → abandonné). Les ordres restent à l'atterrissage (non explicites) :
+  l'avion refait le plein et repart. Silo : le missile lance le compte à rebours du silo (sa recharge), puis
+  `Build::do_missile_launch` (événement 20 : son MISSILE_LAUNCHED, « missile détecté » 0x8fc, « nucléaire lancé »
+  0x8e8 / « détecté » 0x8d4 + sons).
+- IA aérienne de `do_launch` (joueurs non humains, toutes les 32 images) : meilleure cible entre villes attaquées
+  (alliées × 2), forts et merveilles ennemis (pondération des merveilles, ×10 / ×100), en évitant la DCA 0x20b à
+  0x900 sans STEALTHBOMBER ; les avions de la base y patrouillent (chasseurs seuls au-dessus d'un allié). Silo (toutes
+  les 128 images) : nucléaire sur villes (bâtiments × (pv + 1000)), forts, merveilles sans unité amie à 0x1800 et pas
+  à l'Armageddon ; autres missiles : villes attaquées (sinon 1 fois sur 10, ÷ 50), forts, merveilles, bâtiments.
+- Interface (Mac + SDL) : Frappe aérienne, Patrouille aérienne, Rappel sur les avions et les bases ; clic droit avec
+  des avions = frappe sur un ennemi, sinon patrouille.
+- Déterministe (test 3 chasseurs vs 2 chasseurs + 1 fantassin, arm64 = x86_64).
+- Tirs (2026-12-03) : vrais projectiles (`fire_ammo`) ou animation d'attaque (bombes larguées par les événements
+  d'animation), recharge du type ; les bombardiers paient `bombing_mana_cost` de carburant par passe (plus de « une passe
+  et retour »).
+- Attaque au sol des avions (AIR_ATTACK_GROUND, `Group::action_air_attack_ground`) : avions, et avions / missiles dans
+  les aérodromes, porte-avions et silos sélectionnés ; un missile par ordre, un groupe avec des bombes nucléaires ne lance
+  qu'elles ; refus avec message (bouclier antimissile, territoire en paix, hors de portée = carburant × vitesse,
+  « plus de carburant »). Le missile meurt en tirant. Bouton ATTAQUER LE SOL (1,0) sur les avions, (3,3) sur les bases
+  (emplacement original non confirmé).
+- Missiles : bouclier antimissile à l'impact (messages 0x690 / 0x6a4) ; nucléaire (`sim/nuke.*`, Nuke::add_nuke /
+  do_damage) : onde de choc de 100 à SPLASH × 0xc0 (délai 10, 30 images), dégâts une fois par objet, déclaration de
+  guerre des IA touchées sur leur sol, Armageddon +1 à 110 images ; `nukes_in_flight`.
+- Réactions : une base touchée fait décoller son dernier chasseur plein (`Object::attempt_launch`, compteur de lancement
+  plein, rien en cours) ; porte-avions en patrouille → `Group::action_scramble` (avions au repos et pleins en patrouille
+  au-dessus) ; un porte-avions neuf arrive avec ses chasseurs-bombardiers (le maximum) ; ralliement (`Build::train`) :
+  tous les points valides deviennent des points de passage, le premier sur un bâtiment ennemi → STRAFE (missile refusé
+  par un bouclier : 0x99c en rouge), sur une autre de nos bases → changement de base ; les attaques de groupe recadrent
+  les STRAFE en cours. Tir anti-aérien : FLY_LOW à moins de 0x900 de la cible / du point / de la base
+  (`is_flying_low`), sinon FLY_HIGH.
+- Rendu nucléaire (NukeOut, événement 21) : anneaux de feu / de poussière suivant l'onde, champignon (tige, chapeau),
+  éclair d'impact, tremblement de la caméra, sol brûlé permanent (`nukescorchedearth1..4.tga`, modèles `nukestem`,
+  `nukecap`, `nukeglowring`, `nukedustring`). Formes approchées (les shaders de bruit de l'original ne sont pas portés).
+- Avions dessinés à leur altitude avec roulis et tangage. Simplifié : relief du cratère (`terraform_for_nuke` non
+  décompilé), animation d'atterrissage (spec anim), oiseaux gaia.
+
+### Interface
+- **Une seule application pour tous les OS** (2026-12-01) : toute l'appli est dans `apps/shared/` (options de la ligne
+  de commande, menus, vue de jeu, HUD, UI des scripts, carte de commandes, LAN) et `platform/common/` (moteur d'UI +
+  polices stb_truetype, rendu des unités, quad du logo), écrits contre l'API `ron::gfx`. Par OS il ne reste que le
+  moteur de rendu (`platform/metal` / `platform/gl`, même API) et une coquille fenêtre + événements
+  (`apps/map-mac/main.mm` ~330 lignes, `apps/sdl/main.cpp` ~200 lignes). Avant : `main.mm` + `frontend.mm` (~6400
+  lignes) traduits à la main en `game.cpp` + `frontend.cpp`. Vérifié : captures Mac (Metal) et SDL (OpenGL) identiques
+  au pixel près sur le menu, 36 pixels sur 1 024 000 différents en jeu. Les options de test Mac (`--select`, `--option`,
+  `--move`, …) marchent maintenant aussi sous Windows. Préférences : fichier `settings.txt` partout (Mac :
+  `~/Library/Application Support/OpenRiseOfNations/`, réglages NSUserDefaults importés au premier lancement).
+- Bouton DISBAND (dissoudre) dans la carte de commandes, unités et bâtiments (Mac + SDL).
+- Carte de commandes (2026-12-01, `UnitOut::make_options` relu) : ATTACK_TO (attaque-déplacement : MOVE_TO avec
+  `orders = 2`, ou attaque si on clique un ennemi), REPAIR (citoyens, SWARM_AROUND ordre 13 ; clic droit d'un citoyen
+  sur un bâtiment allié : construire un chantier / réparer un bâtiment abîmé), exploration auto (UNITMASK 0x100,
+  orange quand active), et avec le **menu avancé** (bouton `advanced_options` de la barre, réglage `AdvancedMenu`) :
+  PATROL (4,0), STANCE (2,2) et FORM (3,2) qui montrent la posture / formation la plus fréquente (icônes TEX_ORDERS_0,
+  orange si mélangées ; clic = suivante, Maj = précédente). Curseurs Attack To / Repair pendant le ciblage.
+- Alarmes (`sim/alarm.*`, ALARM opcode 27) : bouton ALARM_PEASANT des citoyens (chacun file dans le bâtiment ami le
+  plus proche qui a de la place, filtre FILTER_CAN_GARRISON = 21 porté dans `valid_filter`), et ALARM / ALL_CLEAR des
+  villes en (4,0) : les citoyens dans le rayon de la ville s'y abritent jusqu'à sa capacité (ville + bâtiments de sa
+  liste), puis la fin d'alerte vide les bâtiments. Bâtiments : BACK_TO_WORK (1,3), EJECT_ALL (2,3), DISBAND (4,3)
+  remis aux places de la spec.
+- Infobulles (ui-spec 6.5) sur la carte de commandes : après 2 ticks immobile, boîte en bas à gauche au-dessus du
+  HUD (plaque « scroll » teintée noir, largeur ≤ moitié de l'écran, polices helpbox_size1..5), titre NAME + DESC
+  d'options.xml, et pour former / rechercher / construire le nom du type et son coût en icônes (blanc si payable,
+  rouge sinon). Balisage `{ } [ ] {*n #ICONn` et plaque « scroll » dans `platform/common/ui` (réutilisés par
+  `script_view`).
+- Marché (ui-spec 6.2, `draw_market_area` / `draw_market_button` / `on_button_clicked`) : volet gauche du panneau
+  des ressources, titre Acheter | Vendre (noms d'options.xml), une paire de boutons par bien du marché (nourriture,
+  bois, métal, pétrole) avec le prix en richesse par lot de 100 (chiffres jeu 1, teinte achat 0x006C1E / vente
+  0x007B9B, x2/3 si désactivé). Clic = BUY 57 / SELL 60 (Maj = x5, Alt = tout) via `issue_buy / issue_sell`. Les
+  trois volets (marché / ressources / infrastructure) s'ouvrent et se ferment au clic, état gardé dans `ResourcePanel`.
+- Minicarte : calque territoire (render_borders) : couleur de bordure du propriétaire par demi-wcoord, alpha 0x50
+  dedans / 0xC8 sur les bords (voisin non possédé ou non allié), sous le brouillard ; recalculé toutes les 15 frames.
+- Simulation : patrouille au sol (`sim/patrol.*` : PATROL opcode 10, ordre GROUP_PATROL, `do_patrol`,
+  `redo_patrol_order` dans `finish_insert`), UNITMASK opcode 32 (`group_action_unitmask`).
+
+### Héros (en cours, `docs/heroes-spec.md`)
+- Liste des héros par joueur (`sim/heroes.*`) : créée à l'init de toute unité héros, libérée à sa mort ; rayon
+  d'aura (améliorations des généraux, Parménion, Wellington, Koutouzov, Armée de terre cuite, patriotes) ;
+  `find_hero` / `has_general` réels à la place des stubs (déplacement de groupe en marche forcée, LOS Ptolémée /
+  PDG, pillage du despote / Spitaménès à la capture). Testé : cegeneral3 (14 généraux), europe, capture, 3000 frames avec IA, arm64 = x86_64.
+- Sorts (`sim/spells.*`) : commande SPELL (opcode 23, passe déjà par le LAN), ordre CAST_SPELL, `do_cast`, coût et
+  mana (dépense, régénération, bonus français / Memnon / tech), sorts actifs et expiration. Sorts sans cible
+  seulement. Sorts de général faits : embuscade, marche forcée (vitesse des troupes dans le rayon, vérifiée sur
+  cemicrowars : +19 %), ravitaillement. `ron-sim --spell WHO:o@FRAME/TYPE` (635 embuscade, 636 marche forcée).
+- Retranchement (unités militaires inactives dans le rayon, sans ennemi proche, en territoire allié sauf Antipater).
+- Interface : boutons Marche forcée / Retranchement / Embuscade (ligne 1, icônes du jeu) sur la carte de commandes,
+  Mac et SDL / Windows.
+- Leurres (cast_create_decoy, durée decoy_time, attrition en vue ennemie), STOP_SPELL (opcode 29), auras d'armure
+  (UnitData::armor), d'attaque (UnitData::attack) et de soins (Antipater / Wellington, héros de gouvernement), IA :
+  branche héros de think_spellcaster + Army::use_generals (2026-12-02).
+- Aura de LOS (Ptolémée, PDG) : déjà portée dans `object_los` (fog.cpp). Vitesse de siège ×2 près de 0x162 et
+  repli de l'infanterie moderne seulement sans général en marche forcée (movement.cpp) faits le 2026-12-04.
+- Chariots de ravitaillement (2026-12-04) : liste `Supplies` (`supplies_init` / `close` / `find_supply` /
+  `supply_radius`, sim/heroes.*) tenue par Unit::init, Unit::close et Unit::set_type ; branchée sur l'attrition
+  (`process_supply` : chariot, ou Darius / Koutouzov / 0x16e), les soins (supply_heal_rate, + français, Versailles) et
+  `in_supply` (cadence de tir du siège). SUPPLY_HEAL_RATE vaut 0 dans les règles livrées : seuls les Français et
+  Versailles soignent par les chariots, comme l'original.
+- Héros de gouvernement (2026-12-04) : FILTER_GOV_HERO (23) dans valid_filter, `find_gov_hero` ; apparition à
+  l'achèvement du Sénat (Build::activate), conversion du héros vivant ou formation quand le Sénat finit un
+  gouvernement (Build::finished), Sénat d'une ville assimilée, minuteur de réapparition gov_hero_respawn × 15 à la
+  mort (Unit::close) ; drapeau de l'espion du Kremlin à sa mort.
+- Bouton de sort grisé quand tous les lanceurs sont occupés ou lancent déjà ce sort (indicateur d'Options::add) ;
+  l'arrêt passe par la touche QUEUE (STOP_SPELL), comme l'original, qui n'a pas de bouton dédié.
+- Sorts ciblés (2026-12-04, `heroes-spec.md` 4) : corruption, contre-espionnage, agent double, sabotage, tireur
+  d'élite (get_range, is_valid_target @6763c0, do_cast ciblé avec approche, révélation et durée, casts et
+  remboursements). Ciblage dans l'interface (Options::do_spell / target_spell : mode de visée, curseurs par sort,
+  clic sur la cible). IA : branches espion et unité spéciale de think_spellcaster, Army::use_spies / use_scouts,
+  FILTER_SPELL_TARGET (20) et ObjectsData::find (`objects_find`).
+- Pillage (2026-12-04, `sim/plunder.*`) : Unit::plunder @605b00 (bonus aztèque de massacre, THEDESPOT /
+  SPITAMÉNÈS, généraux / caravanes / chariots, remboursement inca), Build::plunder @623660 (valeur et bien du type,
+  part construite d'un chantier, part du despote, vol russe, mines allemandes, Tikal), appelés comme l'original par
+  Object::take_damage, Object::do_damage, Object::disband (marque aztèque 0x4000) et la démolition (cast_disband) ;
+  ScenarioData::plunder et l'échelle de pillage par leader (+0x914) avec les builtins plunder_enable / _disable,
+  set / get_plunder_scale. Messages 26 / 27 (« Pillage : +N ... », sons CARAVAN / BUILDING_PLUNDERED).
+- THECITIZEN (0x164) : les villes ennemies dans son rayon s'assimilent plus vite (Build::process @61ff27 :
+  minuteur d'assimilation reculé de thecitizen_assimilation_speed - 1 par image). Le sort Assimilate (cast_assimilate
+  @671820) et le vol (PILFER, cast_pilfer @673e80) n'ont aucun lanceur dans les règles livrées (FROM None, aucune
+  exception dans is_castable) : non portés, comme inutilisables dans l'original.
+- BuildData::attack @62e610 : tours, forts et villes + general_building_attack avec un général dedans, Obsidienne,
+  + antipater_garrison_attack_bonus avec Antipater en garnison.
+- Reste : héros CtW (avec le mode Conquête du monde, non porté) ; type exact des cibles d'agent double pour l'IA
+  (slots +0x4c / +0x178, sans effet : aucune branche IA ne le lance).
+
+## Simplifications connues (TODO)
+- Garnisons : avions des aérodromes / porte-avions (ordres de mitraillage, can_carry), insertion QUEUE_FIRST
+  d'action_garrison, emballage du siège avant d'entrer, comptes de l'université à la sortie des érudits. (Faits le
+  2026-12-04 : branche capture, bâtiments détruits / capturés, kill_contents, compteurs +0xa28.., ville et autre
+  bâtiment de la ville dans do_garrison ; la fin de transport était déjà dans transport_unload.)
+- Alertes d'attaque : branche héros CtW (2683) et `Armies::emergency` (local_30) de `do_damage` absentes (l'alerte IA
+  de ville sur coup reçu par un bâtiment de collecte ou la ville est faite, 2026-12-04) ; éclaireur
+  = type 69 (pas le type de remplacement de la civilisation).
+- Alarme : faite le 2026-12-04 (reste le prélude ScenarioData::ignore_orders, commun aux actions de groupe).
+- Emballage : les marchands (types 0x3d / 0x3e / 400) ne se déballent pas encore (bloc 2x2 du marché, `unpack_merchant`) ;
+  l'IA ne repositionne pas son artillerie avant de déballer.
+- Infobulles : seulement sur la carte de commandes (pas sur les objets de la carte, les panneaux, la minicarte) ; pas
+  de raccourcis clavier ni de texte help.xml ; verbosité fixe (2).
+- Marché : infobulles d'achat / vente sans les variantes Maj (500) et Alt (tout).
+- Alerte de ressources (`warn_resources`) : seul le flash rouge est fait ; message MessageWin et son S_NOFF_* absents ;
+  appelée seulement depuis la carte (construire, former / rechercher), pas depuis les sorts ni la déclaration de guerre.
+- Volet infrastructure : le test « à l'intérieur » (vslot 0x60 du type) est pris comme université / puits de pétrole, et
+  le test ptype +0x218 des caravanes n'est pas modélisé.
+- Bibliothèque : les pièces `misc` de la carte (séparateurs) que `IFaceLibrary::on_redraw` dessine aussi sont omises
+  (ordre de profondeur non résolu) ; GameInfo.flags bit 31 (autres techs finales) pris à 0.
+- Interface : messages de jeu hors scripts ; minicarte : couleurs de relation (pref 0x100) et filtre d'alpha par onglet absents.
+
+## Reste à faire (par priorité)
+
+1. **Interface**
+   - Menus réels (2026-12-03) : pages de topmenu.xml (MAINMENU / SOLO / MULTI / OPTIONS) avec help.xml, Options et
+     profils (optionswin.xml, six volets, `apps/shared/optionswin.*`, réglages appliqués en jeu : vitesse, couleurs
+     de relation, verbosité, volumes / musique, vitesse de défilement, départ en pause, options de leader), menu de
+     jeu de MainMenu::go (Options, Charger, Astuces, Abandonner = Verb::Resign, Stats, Quitter), fenêtre d'astuces,
+     crédits, À propos. Résolutions natives (modes de l'écran, plein écran) et langue (langues présentes dans Data/,
+     polices CJK de secours). Libellés Fenêtré / Plein écran / Profils / Noms des joueurs traduits (loc 0x13fc4, 0x13fb0, 0xee98, 0xeeac).
+   - Bibliothèque : terminée (2026-12-03 : codes 2 à 4 d'`options_disabled` morts dans l'exe ; techs au-delà de
+     l'âge de fin vérifiées).
+   - Messages et alertes du jeu hors scripts (MessageWin) : faits pour les techs (recherche terminée, âge d'un autre
+     joueur, gouvernement), les captures de villes, les défaites et les alertes d'attaque (2684..2691) ; rencontres, diplomatie (tiers et coéquipiers), ruines, attrition, carburant, assimilation, croissance des villes et
+     caravanes faites (2026-12-02) ; cité fondée, capitale déplacée, merveilles (finie / capturée / abandonnée), unités créées, limites de
+     population / caravanes, recherche nucléaire, capitale perdue / reprise faites (2026-12-03) ; restent les ~50 autres sources (`re/analysis/callers_msgwin.txt` : attaques, unités
+     formées, captures, défaites, sorts, attrition, carburant...), les sons et `do_notice` ; minuteries.
+   - Mode HUD réduit : fait (2026-12-02) ; reste le panneau de sélection réduit (`main_streamlined`, file seule).
+   - Minicarte : couleurs de relation et filtre par onglet faits (2026-12-02) ; le panneau de statistiques lui-même reste à faire.
+   - Infobulles : objets de la carte (nom, propriétaire, PV), minicarte, plafonds et boutons de barre (help.xml)
+     faites (2026-12-02) ; restent OPTION_STATX / GOOD / QUEUE / UNIT_INFO, terrain (OPTION_LAND), frontières,
+     (niveaux de verbosité faits le 2026-12-03 : Scene::load_help_key, LV/MV/NV/V, $HOTKEYSTRING). Raccourcis : table par
+     défaut faite (2026-12-02), personnalisation faite (2026-12-03 : volet Raccourcis, `keymap.cpp`, prefs
+     « Hotkey.NOM », touche affichée dans les infobulles). Chat (ChatBox, Verb::Chat, « Dialoguer ac alliés / tous /
+     ennemis »), ping (Verb::Ping = process_ping, pic d'un point, anneau minicarte + son PING), OPTION_LEFT / RIGHT
+     (do_rotate : formation ±60°), CYCLE_PATRIOT (héros de gouvernement), touche QUEUE faits le 2026-12-03.
+     Modificateurs faits (QUEUE Maj -5 / Ctrl -10 ; rotation Alt 45° / Maj 30° / Ctrl 20° / 60°). Reste : arcs de
+     ping (PingSplineGenerator, glisser).
+   - Diplomatie : fenêtres principale et de négociation faites (diplo.cpp), résumé (draw_summary) et biens
+     échangeables (draw_current_resources) faits le 2026-12-02 ; chat fait (2026-12-03 : journal STRINGBOX, EDITBOX,
+     Dialoguer / ac allié / ac tous, colonne chat_state 0/1/2 = normal / destinataire de « Dialoguer » / ignoré),
+     titres (Diplomatie / Négocier), boutons exiger / tribut affichant les montants (on_button_redraw), titres de
+     draw_titles, verrou des équipes 0xe740, war_blocked, say_no_war (0x83a4). Restent : écran de statistiques
+     de fin, nubs (misc_point).
+2. **Carte de commandes** : terminée le 2026-12-03 (patrouille QUEUE_LAST, tir au sol des avions, emballage /
+   déballage de l'artillerie, messages « hors de portée » / « territoire allié »). Historique : GUARD, FOLLOW, ATTACK_GROUND et ADVANCE faits (2026-12-02). Transformation en barge
+   simulée (2026-12-02). Boutons TRANSPORT / DISEMBARK et barge de marines faits
+   (2026-12-02 ; reste son bonus de vitesse, lié au terme de niveau de leader encore en TODO dans `update_speed`). Chaînes uber vérifiées. Restent l'ajout de points de patrouille (QUEUE_LAST), tir au sol des avions
+   (action_air_attack_ground), dépliage de l'artillerie avant de tirer (packers), messages « hors de portée » /
+   « territoire en paix ».
+3. **Héros** : terminés hors CtW (pillage, THECITIZEN, attaque des bâtiments avec général faits le 2026-12-04).
+4. **Aviation** : terminée le 2026-12-03 (voir la section Aviation).
+5. **Sauvegardes / chargement** : terminées le 2026-12-04. Format v3 (`apps/shared/savegame.*`) : instantané de tout
+   l'état de la simulation (`engine/sim/snapshot.*`, compressé zlib, 0,7 Mo pour europe à f3000) en plus des
+   commandes ; le chargement l'applique sur une partie neuve du même départ (≈ 2 ms au lieu du rejeu). Les commandes
+   restent le repli (autre build : empreinte de disposition `snapshot_layout` différente, fichiers v1 / v2) et
+   l'historique des sauvegardes suivantes. Reste hors périmètre : le format natif `.rsv` de l'original (non lu).
+6. **Test LAN réel Mac ↔ Windows** sur un vrai PC (seulement simulé avec Rosetta jusqu'ici).
+7. **Simulation** : routes des caravanes (packers), CTW, terraformation, bonus de leader (techs, raretés, merveilles),
+   règles CBP.
+8. **Simplifications à reprendre** : garnisons (sortie et retour au travail faits le 2026-12-03, bâtiments détruits /
+   capturés, ville et autre bâtiment de la ville le 2026-12-04 ; restent les avions et les détails de la liste) ; alarme faite le 2026-12-04 ; voir « Simplifications connues ».
+
+## Outils de test
+- Jeu sur ce Mac : `/Users/yohanmbp/Library/Application Support/Steam/steamapps/common/Rise of Nations`
+  (scénarios dans `scenario/`, ex. `Chess Exercise/cegeneral3.scx` pour les généraux).
+  x86_64 : `UNIVERSAL=1 bash build-mac.sh` puis `arch -x86_64 ./build/ron-sim ...`.
+- `build/ron-sim <jeu> <scx> --frames N --digest-every K` : empreintes déterministes (comparer arm64 / x86_64).
+- `build/ron-sim ... --snap-at F` : instantané de l'état à l'image F, rechargé dans une partie neuve (re-sauvegarde
+  comparée), la suite continue dans la partie chargée ; avec l'auto-contrôle, vérifie la sauvegarde complète.
+- `build/ron-lan-sim` : hôte + client LAN simulés (`--save` / `--load`, `RON_NO_SNAPSHOT=1` : reprise par rejeu).
+- `build/ronmap <jeu> "random:STYLE:TAILLE:SEED:JOUEURS:VILLE:EQUIPES" --no-fog --no-hud --snapshot x.png`.
+- Ghidra : `re/tools/ghidra-run.sh DecompileFunctions.java re/jobs/<args>.txt`.
+
+## Journal
+- 2026-12-02 : diplomatie, négociation : résumé d'après `IFaceDiploNeg::draw_summary` @00801e30 (en-tête selon
+  l'état : rien / don / exigence / proposition, entrante ou envoyée, chaînes 0x8b4c..0x8cc8 ; une ligne par bien
+  hors connaissance « You give them / They give you N bien (Corruption: P%) », P = 100 − clamp(epoch[2] ×
+  commerce_tribute + base_tribute, 1, 100) du donneur ; « Everyone declare war on X » par attaque commune ; pied en
+  bas ; états 1 / 2 clignotants rouge / vert ↔ blanc toutes les 8 graphic ticks ; police 12 gris 188). Biens d'après
+  `draw_current_resources` @00802e10 : lignes arrêtées au premier bien non disponible aux deux (type_avail), stock
+  moins notre offre tant que nous n'avons pas accepté, chiffres bitmap. `update_click_stamp` @00803520 est vide (pas
+  de flash au clic). Test : `RON_DIPLO_DEAL=0:100,1:-200,T:1,Z` (offres / traité / accords posés directement, test
+  seulement) avec `RON_DIPLO_WHOM=1 --diplo` : capture vérifiée (« Incoming PEACE Proposal » en rouge, deux lignes à
+  49 %, nourriture 300 → 200, ACCEPT / REJECT ; métal et pétrole masqués à l'âge 1). Non fait : verrou de
+  team_style, exe Windows.
+- 2026-12-02 : bibliothèque terminée. `draw_button_underlays` @00806960 relu : conforme (bande décalée selon le type
+  d'âge, −4 px aux extrémités). Messages `options_disabled` (@00817990 carte, @00806b50 bibliothèque), partie
+  bâtiments : `sim::build_options_disabled` (`costs.cpp`) : 1 « Captured! Assimilating » (+ m:ss restant pour une
+  ville, d'après Build::process), 5 « Needs Nearby City » (hors `scenario_mode`) ; `State.disabled / disabled_msg`,
+  la bibliothèque s'affiche alors en carte vide, message en police 18 blanc ombré noir centré sur les rangées 0-2,
+  seuls EJECT_ALL / ALARM / ALL_CLEAR / BACK_TO_WORK / GATHER / DISBAND restent, rangée 3. Outils de test de l'appli :
+  `--spawn-build WHO@TYPE@X,Y` (bâtiment fini, affiche son o) et `--end-tech N`. Captures : bibliothèque hors ville
+  (carte aléatoire AFRICA et ceaging1) → « Needs Nearby City » + bouton Dissoudre ; bibliothèque dans la ville de
+  ceaging1 avec `--end-tech 5` → âges II-VI éclairés, VII-VIII sombres. Format exact de `say_short_timer` supposé
+  (m:ss), non vérifié en image. Exe Windows non recompilé.
+- 2026-12-02 : bibliothèque, `draw_button_underlays` (@00806960, `re/decomp/library2`) : si la partie ne couvre pas
+  les 8 âges (starting_technology ≠ 0 ou ending_technology ≠ 7), `hud::Library::partial_span` fait dessiner sous chaque
+  bouton d'âge visible sa bande 46×39 de `age_underlay` (décalée de 47 px par âge, à rect − (5, 1), −4 px à gauche du
+  premier et à droite du dernier). Compile (Mac) ; non vérifié en image (aucun scénario de test à période partielle).
+- 2026-12-02 : diplomatie, popup de déclaration (Options::do_declare_war @007216b0, `re/decomp/diplo2`) :
+  `MapRenderer::confirmDeclare` (diplo.cpp) : « Declare war on X? The cost is … » / « Cancel alliance with X? … »
+  (coût du type 0x29c + whom, +8 en alliance, biens disponibles « n Bien » joints par « , »), Oui / Non modal
+  (`runPopupLive`, hors sauvegarde : décision locale avant la commande), sinon warn_resources ; déjà en guerre :
+  rien ; moins de ally_to_war_delay après une rupture : ligne rouge 0xe72c. Compilé (Mac, Windows) ; NON vérifié
+  par capture (le --click sans dessin n'atteint pas la fenêtre diplo). Restent équipes verrouillées (0xe740),
+  war_blocked, say_no_war, titre du popup.
+
+- 2026-12-02 : interface, messages de jeu : GameEvents 10-18 émis par la simulation (présentation seulement, hors
+  empreinte) : rencontre (`leader_meet`, say_meet), diplomatie (`leader_set_diplo`, set_diplo : lignes entre deux
+  tiers rencontrés, DARK_ORANGE supposé (255,140,0)), coéquipier qui suit (ally_diplo : « War declared with … » /
+  « Alliance cancelled with … »), ruines (`explore_goody`), attrition (`unit_suffer_attrition`, une fois par partie et
+  par leader via `Game::attrition_warned`, 2 lignes blanche + rouge, Russie / usine), avions sans base (`fly_home`),
+  assimilation (`city_assimilate`), croissance (`city_check_upgrade`), première caravane (`city_new_caravan`).
+  `MapRenderer::eventMessage2` (chaînes traduites, couleurs neon / texte du leader, sons) ; `ron-sim` les affiche.
+  Décompilés dans `re/decomp/messages`. Test europe 6000 images avec IA : événements présents, auto-vérification de
+  déterminisme OK (digest `67ea3ed3`) ; `ronmap` : lignes « … have gone to war. », « War declared with … ». Pas de
+  comparaison arm64 / x86_64 cette fois. Restent les bulles de texte et say_full_name.
+
+- 2026-12-02 : interface, infobulles : `help.xml` chargé par `Hud::init` (ENTRY → STRING, BULLET = ligne « • »),
+  `Hud::help_key` (Scene::load_help_key : clé, +MV, +NV), `help_key_at` (minicarte IFACEMINIMAP_MOUSEOVER, display
+  MAIN, POPCAP / CITYCAP, boutons de barre, aide, menu) ; objets de la carte (`State::object_tip`,
+  OPTION_MOUSEOVER_OBJECT simplifié : nom, propriétaire, points de vie ; 3 ticks d'attente). Captures ceaging1
+  vérifiées (minicarte, éclaireur « Scout (Player) Hit Points: 50/50 »).
+
+- 2026-12-02 : interface, minicarte : couleurs de relation (pref 0x100, OPTION_TOGGLE_FF_COLORS Alt+C, préférence
+  `RelationColors` : soi bleu, allié cyan, ennemi rouge, neutre blanc) pour les points et le territoire
+  (`minimapColor_rgb`) ; onglet des statistiques (`_statShown` / `_statMode`, Options::exec 0x7b / 0x7c / 0x87-0x90 :
+  F12 / Maj+F12, Alt+Maj+0..9, préférences `StatShown` / `StatMode`) : territoire en bords seulement hors onglet
+  Normal, unités filtrées (1 militaires, 2 économiques à soi et aux alliés, inactives clignotantes, 4 aucune).
+  Capture cemicrowars vérifiée (bleu / rouge inversés). Le panneau de statistiques n'est pas dessiné.
+
+- 2026-12-02 : interface, mode HUD réduit (IFaceMainBase::update_visibility @00811d40, on_redraw @00811600,
+  décompilés dans `re/decomp/streamlined`) : `Hud::opened_` (OPTION_TOGGLE_IFACE_MAIN 317 : bouton display ou Alt+I,
+  préférence `HudOpened`) ; réduit : minicarte au bout droit du rect droit, panneau droit à x = bord du panneau gauche
+  (362 px à 1024), panneaux gauche / droit masqués sans sélection, barre seulement au-dessus du panneau gauche, pas
+  d'horloge ni de boutons de barre, bords `left_tile_only` + `streamlined_end_cap`, flèches gauches ; le bouton display
+  est dessiné après la minicarte. Captures ceaging1 vérifiées (sans sélection, ville sélectionnée, retour au mode
+  ouvert). Simplification : le panneau de sélection garde son dessin normal (l'original n'y montre que la file).
+
+- 2026-12-02 : interface, raccourcis clavier : `re/tools/keymap.mjs --cpp` génère `apps/shared/keymap_table.hpp`
+  (≈290 entrées KeyMap par défaut, hors console et IDE de script). `MapRenderer::handleHotkey` (Console::exec_keymap) :
+  mot de touche VK | Maj / Ctrl (ou Cmd) / Alt (lettres d'après le caractère, donc AZERTY respecté ; le reste d'après
+  la position), mode 1 = menu de construction ; une entrée qui nomme un bouton de la carte de commandes l'exécute s'il
+  est affiché et actif (TRAIN / RESEARCH / BUILD par lignée `type_is`, SPELL → kOptSpell), sinon option globale
+  (`runGlobalOption_param` : F10 / F11 menu, pause, vitesse -/= (`_speed`, timings 200/125/67/50 ms, solo seulement,
+  mot de vitesse dans l'horloge), zoom PgUp / PgDn, Alt+I interface, Alt+R/M/E volets, Maj+Y menu avancé, F9 diplo,
+  Échap, Ctrl+Suppr, cycles et sélections `cycleSelect_how` (citoyens inactifs / actifs, militaires inactifs,
+  généraux, éclaireurs, espions, bâtiments par lignée, recherches en cours ; Ctrl = sans centrer, Maj = tous), Home /
+  Ctrl / Maj / Alt+Home), achat / vente au marché sélectionné. Touches de débogage déplacées : brouillard et bloom
+  sur Ctrl+Alt+F / B (H et F libérés pour HALT / ADVANCE). Option de test `--key [shift+][ctrl+][alt+]X@F`.
+  Captures ceaging1 vérifiées : C (ville sélectionnée et centrée), C puis V (citoyen en production), Alt+Maj+.
+  (5 citoyens), B puis F (pose d'une ferme), = (horloge « Fast ») ; exe Windows compilé.
+
+- 2026-12-02 : carte de commandes, GUARD / FOLLOW / ATTACK_GROUND / ADVANCE : `engine/sim/guard.{hpp,cpp}`
+  (Group::action_guard @6fcd30, Unit::add_guard_order / update_guard_order / do_guard @5e5c70 avec la rotation du
+  décalage de formation lue dans l'asm ; action_follow / do_follow @5e65d0 (suivi d'un passager via son navire) ;
+  action_attack_ground @704520 / do_attack_ground @5f1410, `can_attack_ground` @61db20, `LeaderData::is_peace`
+  @6e1200), verbes 9 / 30 / 31 (`issue_*`, `process_*`), `Order.guard_* / accuracy / attack_unit`, branchés dans
+  `do_job` et `finish_insert` (QUEUE_FIRST). Carte : ADVANCE (2,0), GUARD (3,0), ATTACK_GROUND ((0,1), ou (1,0) en
+  mer) en menu avancé (UnitOut::make_options @615fc0) ; ADVANCE = attaque-déplacement à 0x480 devant le groupe
+  (Options::exec, asm @71aab1) ; curseurs 5 (tir au sol), 8 (patrouille : TODO retiré), 30 (garde).
+  `ron-sim --guard / --follow / --attack-ground`. Notes : MoveOrder +0x24 = timer ; l'angle `- 0x10000000` du
+  décompilé est un pointeur de 8 octets (= +180°). Tests cemicrowars : char qui escorte le général jusqu'à
+  (8952, 21672), voiture blindée qui suit et s'arrête à ~1270, artillerie qui tire au sol toutes les ~110 images ;
+  une cible lointaine en diagonale est refusée (vector_dist surestime de ~6 %, comme l'original). Empreintes 1500
+  images avec IA identiques arm64 / x86_64 (`e1bb5e42`) ; exe Windows compilé. Boutons de la carte non vérifiés par capture.
+
+Une ligne par action, la plus récente en haut : `AAAA-MM-JJ : quoi (fichiers / résultat du test)`.
+
+- 2026-12-02 : sauvegardes : format « rejeu » (`apps/shared/savegame.{hpp,cpp}`, `.ronsave` : Setup, siège local,
+  image, commandes avec image et siège, réponses aux popups de script) rangé dans Application Support /
+  %APPDATA% / ~/.local/share `OpenRiseOfNations/Saves`. `CommandManager::Record` garde le siège, `replay()` ;
+  `net::encode_setup / decode_setup` factorisés (WELCOME du LAN inchangé) ; `MapRenderer::saveGame / resumeFrom`
+  (rejeu image par image sans présentation, puis messages et événements de script ignorés) ; menu en jeu « Save
+  Game » (hors LAN), menu principal « Load Game » (écran de liste `load`), `App::frontEndLoad`, options `--save
+  PATH@F` / `--load FILE`, somme de contrôle affichée. Test : cemicrowars avec 3 déplacements, sauvé à f600 :
+  partie continue et partie rechargée identiques à f1200 (`83315c30`) ; captures du menu principal (7 boutons) et de
+  l'écran Load Game vérifiées. Exe Windows compilé.
+
+- 2026-12-02 : interface, pings et sons des messages du jeu : `View::add_event` (ping minicarte dans la couleur du
+  message, 180 ticks supposés, ANNOUNCE_CIRCLE ; jusqu'à 200, sans effacer les autres) et `View::play_global`
+  (SoundGlobal) ; `MapRenderer::messageExtras`. Sons : RESEARCH_COMPLETE / AGE_ADVANCE_* / GOVERNMENT_CHANGE_*,
+  YOU_CAPTURED_CITY / YOUR_CITY_CAPTURED, YOUR_CAPITAL_ATTACKED / ALLY_UNDER_ATTACK / CITY_BEING_ATTACKED /
+  RAID_ATTACKED / SCOUT_ATTACKED / BEING_ATTACKED. Localisés : recherche (bâtiment), capture (ville), attaques
+  (cible) ; `GameEvent` kind 8 porte x / y. Tests : cemicrowars `--play 1` f919 son + ping visible (capture),
+  ceaging1 f201 RESEARCH_COMPLETE ; cemicrowars 2000 frames self-check OK ; exe Windows compilé. Écarts : AIR_RAID (attaquant avion) et les
+  variantes de son de recherche (slots 0x34 / 0xc du type) non distingués ; durée du ping (ping_times) supposée.
+
+- 2026-12-02 : simulation + interface, alertes d'attaque : estampilles de `Object::do_damage` @64a480 portées
+  (`attack_stamps` dans `combat_damage.cpp` : seuil hits/4 ou /10 pour forts / tours / centres-villes, ville normale /
+  capitale / raid, citoyen au travail sur un bâtiment de ville, propriétaire du territoire, unités / raids ; nouveaux
+  `Leader.capital_stamp / ally_stamp`, `City.attack_stamp / raid_stamp` écrits) ; `GameEvent` kind 9 (+ x / y / city),
+  affiché par `ron-sim` et traduit dans `eventMessage` (2684..2691, blanc, filtrage par joueur / allié). Tests :
+  cemicrowars f918 « We are under ATTACK by Player! » (capture vérifiée en `--play 1`), tut2 / cemicrowars /
+  cegeneral3 self-check OK. Notes : estampilles du leader à 0 au départ (mise à zéro supposée de LeaderData), donc
+  pas d'alerte avant l'image 300 ; type d'éclaireur = 69 ; non faits : branche héros CtW (2683), `Armies::emergency`,
+  ping / cercle, sons, `do_notice`. Exe Windows compilé.
+
+- 2026-12-02 : interface, messages de capture et de défaite : `MapRenderer::eventMessage` (GameEvent 1 / 2, d'après
+  `Cities::capture_city` @00733380 et `Leader::defeat` @006ecb00) : 275 / 274 / 270 (captureur : sans butin, un bien,
+  capitale pillée), 277 / 272 (victime), 2306 « defeated » (gris, durée -2, clignotant : `Message.blink`, rythme
+  `graphic_tick & 8` supposé). Tests tut2 : « City of Ethandun lost. » (f284, capture vérifiée), en `--play 1`
+  « City of Ethandun captured. Plunder: +125 Metal » (f266) ; tut2 1000 frames self-check OK ; exe Windows compilé.
+  Non faits : bulles, événements des alliés, `do_notice` ; défaite non vue à l'écran (ping et son ajoutés depuis).
+
+- 2026-12-02 : interface, messages du jeu (1re tranche) : `gain_tech` notifié consigne un `GameEvent` kind 8 (journal
+  outil, hors simulation) ; `MapRenderer::techMessage` (d'après `Leader::gain_tech` @006dcb60) : 2295 « research
+  complete » (néon du joueur), 2298 âge d'un autre (rouge), 2299 / 2300 gouvernement ; `View::game_message` (durée
+  standard), `MapRenderer::locStrings` partagé. Appelants de MessageWin listés par Ghidra (`re/jobs/callers_msgwin.txt`).
+  Test : ceaging1, Written Word fini à f201, ligne affichée (capture vérifiée) ; cemicrowars 3000 frames self-check OK ; exe Windows compilé.
+  Non faits : nom complet / « Computer », sons, `do_notice`.
+
+- 2026-12-02 : interface, bibliothèque, vue des techs finales (exe Windows compilé) (« jeopardy ») : `Library.finals / fin[4]` (cellules
+  40..43, types 579..582) dans `hud_library` (condition de `update_visibility` @008081e0 : `has_preq(579)`, pas de
+  game_rules 11 ni de flags bit 31), `Hud::draw_final_techs` (d'après `on_redraw` @008071d0 / `on_button_redraw`
+  @00807b00 : jep_back0, bouton allumé, étoile + overlay_complete, barre teintée par ligne, bouton éteint au survol
+  si désactivé). Outils : `--tech T` et `--stock N` (appli, tests seulement). Captures ceaging1 vérifiées (580
+  acquise, 579 lancée par clic avec barre, 581 / 582 disponibles). Écart : la condition `semaphore[1] & 8` d'`on_redraw`
+  n'est pas modélisée.
+- 2026-12-02 : commit `0e66529` (mini-bibliothèque, panneau bibliothèque, marché, alertes, infrastructure).
+
+- 2026-12-02 : interface, bibliothèque. Mini-bibliothèque (`hud_mini_library` dans `game.cpp`, d'après
+  `IFaceMiniLibrary::update_visibility` @008145a0 ; `Hud::draw_mini_library`, `on_redraw` @00814210 / `toggle`
+  @00813860) : prochain âge et prochaine tech de chaque ligne, crans `epoch[cat]`, progression teintée (ORANGE âge,
+  HOT_RED / CYAN / GREEN / YELLOW par ligne), clic = QUEUE_UP à la première bibliothèque, réduction persistée
+  (`MiniLibraryOpen`), infobulle RESEARCH ; la ligne de messages des scripts descend à 100 px quand elle est ouverte.
+  Panneau bibliothèque (`hud_library`, d'après `IFaceLibrary::update_visibility` @008081e0 ; `Hud::draw_library`) à la
+  place de la carte pour une bibliothèque terminée : grille âges × lignes (colonne = TechTypeData age), boutons non
+  dessinés quand le fond `_library_full` les montre déjà, acquis / en cours teintés (`get_tech_color` @72bd80),
+  colonne de catégories = raccourci vers la tech disponible ; clic = OPTION_RESEARCH. Outil : `--click X,Y@F`
+  (`MapRenderer::testClick`). Tests ceaging1 : mini-bibliothèque (Written Word mis en recherche, ressources débitées,
+  barre de progression), réduction / réouverture, panneau (Code of Laws lancé depuis le panneau, infobulle Coinage).
+
+- 2026-12-02 : interface, marché et ressources : `update_visibility` @0081ba60 relu (activation = `can_buy_sell`,
+  achat si prix <= richesse, vente si stock >= 100 : déjà conforme ; sans échange, prix -1 donc pas de chiffres,
+  corrigé). Infobulles des boutons du volet (`Hud::draw_tooltip` via `on_button_move` @0081b720 ; achat / vente :
+  chaînes traduites 2719 / 2722 et 2715 / 2717 d'`Options::describe` @724460, lues par `StringTables`). Flash rouge
+  (`MapRenderer::warnResources`, d'après `LeaderOut::warn_resources` @6d3650 / `Console::flash_resource` @7cb8e0)
+  et jaune clignotant au-dessus du plafond (`draw_resource`). Correctif : `--hover` n'était pas gardé si le premier
+  dessin ne trouvait rien sous la souris. Tests : captures caribbean (« Click to Buy 100 Food for 113 »), ceaging1
+  (boutons sans prix ; Colosse trop cher → richesse en rouge, texte noir) ; exe Windows compilé.
+
+- 2026-12-02 : interface, volet infrastructure : `infra_workers` (`econ_gather.cpp`, d'après `draw_infra_area`
+  @00818270), `workers / worker_limit` dans `LeaderEconView`, `LeaderView` et `hud::Resources` (limite =
+  `gather_slots`, caravanes = `get_caravan_limit(who, 1)`), lignes dessinées dans `Hud::draw_resources` (`draw_infra`
+  @00817f30). Capture ceaging1 vérifiée (fermiers 3/3, bûcherons 2/3, autres 0/0). Moteur sim inchangé hors vue.
+
+- 2026-12-01 : section « Reste à faire » réécrite (remplace « Prochaines étapes ») ; état des commits corrigé
+  (`b5c476d` poussé sur la PR #1).
+
+- 2026-12-01 : interface, marché : `Hud::res_button_rect / res_button_at`, volet marché dans `draw_resources`, clics
+  des 3 bascules et des 8 boutons achat / vente dans `mouse_down / mouse_up` (`apps/shared/hud.*`), prix et
+  `can_trade` dans `hud::Resources`, options 57 / 60 / 314-316 et préférence `ResourcePanel` dans `game.cpp`,
+  `--option 57:BIEN@F / 60:BIEN@F` (achat / vente) et `315@F` (bascule) dans `app.cpp`. Correctif : `set_res_flags`
+  invalide le cache de `layout()`. Tests : capture ceaging1 (boutons grisés, pas de marché), caribbean : achat de
+  bois + vente de nourriture → bois 300→400, nourriture 300→200, richesse 408→359, prix mis à jour ; exe Windows
+  compilé. Attention : chaque `--option 315` bascule la préférence enregistrée d'un lancement à l'autre.
+
+- 2026-12-01 : minicarte, calque territoire : `MapRenderer::updateMinimapTerritory` (texture MINIMAP_TERRITORY),
+  `State.has_territory`, couche dans `Hud::draw_minimap`. Capture ceaging1 vérifiée (territoire rouge autour de la
+  ville). Vérification des étapes 1-2 : empreintes arm64 = x86_64 (ceaging1 avec alarmes, cemicrowars avec
+  patrouille / exploration / ATTACK_TO, cegeneral3, cemicrowars 3000 frames IA), exe Windows compilé.
+- 2026-12-01 : vérifié que les chantiers sont déjà dessinés (sous-couche CONSTRUCTION puis échafaudages selon
+  l'avancement ; captures ceaging1, camp de bûcherons à f20 / f60 / f100) : TODO périmé retiré ici et dans `ui-port.md`.
+- 2026-12-01 : interface étape 3, infobulles : `UiRenderer::markup / markup_width / scroll` (`platform/common/ui.*`),
+  `Hud::draw_tooltip`, `hud::Tip`, `State.describe`, icônes `icon_texs.xml`, DESC d'options.xml, coût par
+  `get_cost` dans `game.cpp`, option `--hover X,Y` de l'appli pour les captures. Captures Mac vérifiées (bouton
+  Citoyen : nom + coût nourriture ; bouton Alarme : nom + description).
+- 2026-12-01 : interface étape 2, alarmes : `engine/sim/alarm.{hpp,cpp}` (`group_action_alarm`,
+  `group_action_alarm_peasant`), verbe 27 + `issue_alarm`, FILTER_CAN_GARRISON (21) dans `ai_setup.cpp`
+  (`valid_filter`, jump table lue dans l'exe @67e44d), carte (ALARM_PEASANT / ALARM / ALL_CLEAR / BACK_TO_WORK),
+  `ron-sim --alarm` et mention « inside » dans `--dump-every`. Tests ceaging1 : alarme des citoyens (bûcherons à
+  l'abri), alarme de la ville (5 citoyens à l'abri à f150) puis fin d'alerte (sortie, retour au travail) ; capture
+  de la carte d'une ville vérifiée.
+- 2026-12-01 : interface étape 1, carte de commandes : `engine/sim/patrol.{hpp,cpp}` (PATROL / GROUP_PATROL /
+  `do_patrol` / `redo_patrol_order`, UNITMASK), verbes 10 et 32 dans `commands.*`, `Order.wp_x/wp_y/wp_index`,
+  `unit_is_busy` exposé (`production.hpp`) ; `command_card.hpp` (ATTACK_TO, REPAIR, AUTO_EXPLORE, PATROL / STANCE / FORM
+  en menu avancé, couleur orange, icônes IFACETEX), `hud.*` (bouton advanced_options, `Option.iface/orange`),
+  `game.cpp` (ciblages, `commandRepairAt`, curseurs, réglage `AdvancedMenu`), `--advanced` (appli), `ron-sim --patrol /
+  --attack-to / --explore`. Tests : patrouille cemicrowars (allers-retours x 5 900 ↔ 9 000), exploration (EXPLORE_TO),
+  ATTACK_TO arrivé à (20000, 20000) ; empreintes arm64 = x86_64 (cemicrowars avec les 3 commandes, cegeneral3,
+  cemicrowars 3000 frames `--ai-every 8`) ; capture Mac de la carte vérifiée ; exe Windows compilé. Pas de comparaison
+  avec les empreintes d'avant (pas d'ancien binaire) : la logique ne change que si ces commandes sont données.
+- 2026-12-01 : unification Mac / Windows : `apps/shared/{app,game,frontend,hud,script_view,launcher,platform,host}`,
+  `platform/common/{ui,unit_draw,logo_quad}`, moteur Metal réécrit avec l'API de `platform/gl` (`ron::gfx`), PNG dans
+  `engine/render/png`, coquilles `apps/map-mac/{main,platform_mac}.mm` et `apps/sdl/main.cpp`. Builds Mac / SDL / Windows ;
+  captures Mac = SDL (menu 0 pixel différent, jeu 36/1 024 000).
+- 2026-12-01 : héros étape 3 : carte de commandes commune `apps/shared/command_card.hpp` (Mac + SDL), boutons de
+  sort (icônes TEX_* des sorts chargées dans `rules_techs.cpp`, hors image des règles), retranchement. Snapshot Mac
+  vérifié (boutons visibles), exe Windows compilé, cemicrowars / cegeneral3 / europe arm64 = x86_64, 0 échec.
+- 2026-12-01 : héros étape 2 : `engine/sim/spells.{hpp,cpp}` (SPELL / CAST_SPELL / mana / process_spells /
+  embuscade / marche forcée / ravitaillement), vitesse de marche forcée dans `movement.cpp`, `Order.spell/paid`,
+  `ron-sim --spell`. Tests : cemicrowars avec sorts, cegeneral3, europe, capture, 3000 frames `--ai-every 8`,
+  arm64 = x86_64, scripts 0 échec. Non vérifié explicitement : le refus d'un 2e sort faute de mana.
+- 2026-12-01 : héros étape 1 testée : cegeneral3 / europe / capture, 3000 frames, `--ai-every 8`, digests
+  identiques arm64 / x86_64, scripts 0 échec.
+- 2026-12-01 : héros étape 1 : `engine/sim/heroes.{hpp,cpp}`, `HeroRec`/`hero_mark` dans `game.hpp`, branché dans
+  `objects.cpp` (init), `combat_death.cpp` (close), `capture.cpp`, `groups.cpp`, `fog.cpp` ; spec `docs/heroes-spec.md`.
+  `build-mac.sh` OK ; tests sim non lancés : l'install du jeu (`~/Games/RiseOfNations`) est absente de ce Mac.
+- 2026-12-01 : `docs/STATUS.md` fusionné dans ce fichier, devenu le suivi unique (CLAUDE.md et README mis à jour).
+- 2026-12-01 : aviation (bases, patrouille, frappes, carburant), correctif des rivages du générateur de cartes.
+- 2026-12-02 : diplomatie : verbes TREATY (37), DECLARE (38), CLEAR_ALL (40) (`issue_treaty`, `issue_clear_all`,
+  traitements `process_treaty` @9473c0 / `process_declare` @9472b0 / `process_clear_all` @9470b0 vers
+  `leader_action_*`) ; fenêtre IFaceDiplo (`apps/shared/diplo.cpp`, DIPLOWIN d'interface.xml) : titres, une ligne par
+  leader (statut allié / paix / guerre, contact avec drapeau en couleur d'équipe, « Computer » / « Not Encountered »
+  tant que non rencontré, bouton déclarer, nation, icône d'âge), Fermer ; ouverte par le bouton diplo de la barre
+  (OPTION_DIPLO 163), Échap ferme ; option de test `--diplo`. Statut / déclarer envoient DECLARE directement (le
+  popup de coût de `Options::do_declare_war` reste à faire), ainsi que la négociation, le chat et les clous décoratifs.
+  Capture vérifiée, exe Windows compilé.
+- 2026-12-02 : sauvegardes en LAN : « Save Game » disponible en LAN (setup de l'hôte : sièges et joueurs, commandes
+  de tous les sièges) ; reprise : l'hôte en lobby choisit « Load Game », le nombre de joueurs doit être celui de la
+  sauvegarde ; `Setup.resume` transporte le fichier `.ronsave` entier dans WELCOME (protocole 6, absent des anciens
+  fichiers), les clients le gardent sous `Saves/LAN game.ronsave` et chaque pair rejoue jusqu'à l'image sauvegardée
+  puis relance le lockstep (`Lan::begin`). `savegame::parse / read_file`. `ron-lan-sim` : `--save FILE`,
+  `--load FILE`, ordres de test dérivés de l'image (reprenables). Test : 1200 images d'affilée et 600 + sauvegarde +
+  reprise + 600 donnent le même état (`1ef3529e`), hôte et client synchronisés. Exe Windows compilé.
+- 2026-12-02 : fenêtre de négociation IFaceDiploNeg (DIPLOWIN/NEGOTIATE, `drawDiploNeg`), ouverte par le bouton
+  contact d'un leader rencontré : Demand / Offer par ressource (100, Maj 500, Alt tout le stock ou 1000 :
+  on_button_clicked @00804320), stock et montants en jeu, cases Peace / Ally (proposer ou retirer le traité :
+  on_check_clicked @00803bd0), attaques communes (nouveau verbe PROPOSE_ATTACK 45 -> `leader_action_attack`), bouton
+  statut (déclarer), résumé simplifié, boutons accept / clear avec les libellés d'update_visibility @00804890
+  (PROPOSE, SEND GIFT, DEMAND TRIBUTE, ACCEPT / REJECT, PAY TRIBUTE / REFUSE, CANCEL PROPOSAL / DEMAND), Back, Close.
+  Correctif : le bit 2 des leaders signifie « en vie » (va), pas « éliminé ». Bornes sur `whom` dans les traitements
+  TREATY / DECLARE / CLEAR_ALL. Test : `RON_DIPLO_WHOM=n ... --diplo`. Capture vérifiée, exe Windows compilé.
+- 2026-12-02 : transports amphibies (`sim/transport.*`) : une unité terrestre capable de transport qui entre dans l'eau
+  lance le sort 0x28a (Unit::set_new_location @5f8f30, Unit::do_cast) ; SpellType::cast_transport @670db0 crée une
+  TRANSPORTBARGE (MERCHANTFLEET pour les caravanes) qui reprend ordres et chemin, même ratio de dégâts
+  (Unit::same_damage, UnitData::total_damage) ; à terre, eject_contents rend les ordres (uber : via set_up_insert /
+  finish_insert) et la barge vide meurt. UI : `MapRenderer::followTransports` remplace l'unité sélectionnée par sa
+  barge puis la resélectionne au débarquement. Test caribbean `--move 0:16@48000,22000@5` : embarque vers f300-500,
+  débarque (47880,22296) vers f1750 puis récolte. Digest 2000 frames `4aa7f64d` identique arm64 / x86_64, exe Windows
+  compilé. Non vérifié : chaînes uber, capture de la sélection.
+- 2026-12-02 : boutons TRANSPORT et DISEMBARK : verbe SET_TRANSPORT (14, `group_action_set_transport` @7024b0,
+  `issue_set_transport`, `units_can_transport` = GroupData::can_transport @70b5b0) ; carte (UnitOut::make_options
+  @615fc0) : TRANSPORT (1,2) pour les unités terrestres transportables et les barges chargées (grisé sous le niveau
+  de transport du leader, orange quand actif ; bascule comme Options::do_transport @71c500), DISEMBARK (4,1) sur les
+  barges chargées : clic au sol = SET_TRANSPORT 1 + MOVE_TO avec disembark = 1 (Options::picked_spot @721c40),
+  curseur 29. `ron-sim --set-transport WHO:o@FRAME/flag` et `--disembark WHO:o@X,Y@FRAME`. Tests caribbean : sans
+  ordre de transport, empreinte inchangée (`4aa7f64d`) ; transport désactivé : le citoyen ne prend pas la mer ;
+  DISEMBARK de la barge 0:9 à f700 : retour, débarquement vers f1200, reprise du travail (`cfc37ae9`). Corrigé au
+  passage deux fautes qui empêchaient la compilation dans le travail en cours sur la bibliothèque (`hud_library` :
+  `_game` -> `g` ; `hud.cpp` sous-couches : `p.x` -> `p.left`). Non faits : capture de la carte, comparaison x86_64,
+  exe Windows.
+- 2026-12-02 : barge de marines : quand l'unité qui embarque est des marines (is 0x77), SpellType::cast_transport
+  @670db0 pose `unit_masks2` 0x200 (`umask2::kMarineBarge`) sur la barge, puis update_hits @60e930 (+
+  `americans_marine_hp_bonus`) et update_speed (terme marines toujours en TODO, comme le bonus de transport militaire).
+  `ron-sim --spawn WHO:0@TYPE@X,Y@FRAME` (test seulement, `init_unit` hors commandes) ; le dump des unités
+  embarquées affiche PV, vitesse et masks2 de la barge. Test caribbean : marines et citoyen apparus en (26500, 4500) et
+  envoyés en mer : barges à 120 PV (bit 0x200) contre 50 ; régression `--move 0:16` inchangée (`4aa7f64d`).
+- 2026-12-02 : chaînes uber au débarquement vérifiées : marines apparus (0:7 capitaine, 0:8 et 0:9 suiveurs) envoyés
+  en (48000, 22000) : toute la chaîne embarque, traverse et sort à terre vers f1900 autour de (48086, 22086). Les
+  suiveurs gardent leur ordre 14 tant qu'ils sont à bord (sans effet visible). Simplification « autres passagers non
+  éjectés » retirée : chaque barge ne porte qu'une unité et `transport_unload` vide tout son contenu.
+- 2026-12-02 : transports vérifiés : caribbean `--move 0:16@48000,22000@5` (`4aa7f64d`), + `--set-transport 0:16@1/0`
+  (`defe53e1`, le citoyen reste à terre), + `--disembark 0:9@26000,8000@700` (`02ffa2d3`), marines apparus 2400 images
+  (`5f6753f8`) : arm64 = x86_64 sur les quatre. Captures : bouton TRANSPORT orange sur le citoyen, barge resélectionnée
+  en mer avec DISEMBARK. Exe Windows compilé.
+- 2026-12-02 : héros : STOP_SPELL (Group::action_stop_spell @6fd7a0, `issue_stop_spell`, `ron-sim --stop-spell
+  WHO:o@FRAME`) ; leurres (SpellType::cast_create_decoy @674370, durée de vie et attrition dans Unit::process) ;
+  auras UnitData::armor @610160 et UnitData::attack @6103c0 dans `obj_armor` / `obj_attack` ; soins Antipater /
+  Wellington et héros de gouvernement 0x161 / 0x163 / 0x165 dans `process_healing` ; IA : branche héros de
+  Unit::think_spellcaster @5f27a0 (leurres à l'arrêt, marche forcée / embuscade en mouvement) et Army::use_generals
+  @6f4c30 (`army_add_unit` exporté). `ron-sim` affiche les leurres vivants. Tests cemicrowars : leurres du général
+  0:62 = 8 unités, disparues avant f3000 (decoy_time 2500) ; STOP_SPELL à f50 annule le sort ; partie IA 3000 / 4000
+  images déterministe ; caribbean inchangé (`4aa7f64d`). Non vérifié : un lancer de l'IA (dans cemicrowars ses
+  généraux ne sont dans aucune armée), les valeurs d'aura contre le jeu original. Partie IA + leurres 3000 images :
+  `ef128e6e` identique arm64 / x86_64 ; exe Windows compilé.
+- 2026-12-03 : carte de commandes terminée et aviation. Patrouille QUEUE_LAST (`Group::action_patrol` : départ de
+  `get_loc_to`, point ajouté aux patrouilles en cours). Événement 19 « retour d'ordre » (texte rouge + INVALID_ORDER) :
+  0x83a4 territoire allié, 0x11f58 cible injoignable, 0x83b8 / 0x83cc / 0x83e0 missiles et carburant. Emballage
+  (sorts 651-658, `cast_pack` / `cast_unpack`, remappage par type, temps turc / Napoléon, général 0x162 ×2,
+  animations PACK / UNPACK) : déballage avant de tirer (fight, attaque au sol), au repos (do_guard 70 / 30,
+  think_attack 21 / 7 / 3 en PACKER_AUTO), emballage avant de bouger (`work`) ; `is_packing*` réels. Aviation : voir
+  la section (projectiles, AIR_ATTACK_GROUND, missiles, nucléaire `sim/nuke.*`, attempt_launch, ralliement, roulis /
+  tangage, altitude au rendu). `ron-sim --spawn` crée aussi des bâtiments finis (type >= 414) et range un avion créé
+  sur une base. Décompilés : `re/decomp/packers`, `re/decomp/nuke`, `re/decomp/airai`. Tests cemicrowars :
+  artillerie 0:57 attaque au sol → UNPACK (anim 24, ~90 images) puis tirs ; déplacement → PACK (anim 23) puis marche.
+  Aviation (cemicrowars + `--spawn` aérodrome 447 / silo 520) : bombardier lancé par ATTACK_GROUND sur la base →
+  vol, bombes (anim 12, alertes d'attaque chez L1), retour quand le carburant est dépensé ; bombe nucléaire depuis le
+  silo → vol jusqu'au point, explosion f192, onde de choc sur 1:53 puis les unités voisines (multiplicateur 256 → 116).
+  Correctif : un missile (sans MAX_RANGE) explose seulement au-dessus du point. Partie IA 3000 images `--ai-every 8` :
+  autovérification de déterminisme OK. Non testés : exe Windows / SDL, comparaison arm64 / x86_64, rendu du roulis.
+- 2026-12-03 (suite) : aviation terminée. `sim/air.cpp` réécrit d'après `re/decomp/air`, `air2` (nouveau :
+  Build::do_missile_launch, Group::action_scramble, Unit::do_patrol, Build::process, Unit::process, NukeOut::draw) et
+  `airai` :
+  - vol complet (`do_air_physics`, `bank_aircraft`, `pitch_aircraft`, `air_turn_speed`, `check_fuel` avec approche
+    de piste, `land_plane`) ;
+  - patrouille à points de passage, STRAFE en tête de file, rappel / changement de base = STRAFE sans cible ;
+  - file de lancement `Object::do_launch` (FRAMES_BETWEEN_LAUNCHES = 15) et son IA (aérodromes / porte-avions toutes
+    les 32 images, silos toutes les 128) ; `Build::do_missile_launch` (événement 20, messages et sons) ;
+  - carburant / plein / soin dans `Unit::process` ; `attempt_launch` réel ; scramble des porte-avions en patrouille ;
+    aile complète des porte-avions neufs ; ralliement complet ; `is_flying_low` dans les tirs anti-aériens ;
+  - rendu nucléaire (événement 21 : anneaux, champignon, éclair, tremblement de caméra, sol brûlé).
+  `ron-sim` : `--patrol` sur des avions ou une base envoie LAUNCH_PATROL ; les unités `--spawn` sont suivies ; le dump
+  affiche z / roulis / tangage / carburant / RTB des avions. Tests cemicrowars :
+  - aérodrome + 3 chasseurs, patrouille : décollages f20 / f35 / f50, montée, orbite inclinée (roulis ±55), retour à
+    sec (f420), atterrissage, plein (−2 / image), redécollage, second retour f1270 → atterrissage f1520 ;
+  - silo + bombe nucléaire : compte à rebours, vol, explosion sur 1:51 (f240) ;
+  - déterminisme OK : 500 images et partie IA 3000 images.
+  Non testés : rendu à l'écran (Mac / SDL), comparaison arm64 / x86_64.
+- 2026-12-03 (interface) : vrais menus et options. `frontend.cpp` lit les pages de topmenu.xml (boutons non portés
+  grisés avec une aide), `optionswin.cpp` (nouveau) porte OptionsWin (six volets, art d'optionswin.xml, réglages en
+  prefs « opt.* » avec les valeurs par défaut de PlayerProfile::default_*), `keymap.cpp` (nouveau) les raccourcis
+  personnalisables (table régénérée par `re/tools/keymap.mjs --cpp` : 328 entrées, masque de groupes). Langues :
+  `available_languages`, UTF-16 des fichiers chinois, police CJK de secours (ui.cpp), choix RON_LANG > prefs > langue
+  système. Résolutions : `Host::display_modes` / `set_fullscreen` (Mac + SDL), l'UI suit la résolution choisie.
+  Menu de jeu de MainMenu::go, Options en jeu (F11), astuces (help.xml TIPS), `Verb::Resign` (leader_defeat 6).
+  Captures FR vérifiées : menu principal, Solo, Options (Partie, Raccourcis, Graphiques, Joueur), menu de jeu,
+  Options en jeu, astuces. ron-sim caribbean : auto-contrôle de déterminisme OK.
+- 2026-12-03 (interface, suite) : options appliquées au lancement (`applyOptions` + `sendLeaderOptions` à la fin de
+  `startInteractive` : volumes effets / musique, musique en jeu, départ en pause, vitesse de défilement × scroll_speed/6).
+  Raccourcis : chat (82..85, boîte de saisie, `textInput` relayé par App::text), ping (86, loc 0xe9c0 en consigne,
+  clic = `issue_ping`), Verb::Ping (50) / Verb::Chat (75, texte encodé dans le paquet LAN seulement pour ce verbe),
+  GameEvent 40 / 41 (sons PING, INCOMING_CHAT / MY_OWN_CHAT, visibles des alliés / selon l'audience), rotation de
+  formation (21 / 22), CYCLE_PATRIOT (325 / 326), QUEUE (166). Test : `RON_CHAT_TEST=texte ronmap ... --frames 30`
+  (ligne « King Ferdinand V: ... », anneau de ping sur la minicarte). Décompilés : `re/decomp/hotkeys2`, `re/decomp/ping`.
+  Remarque : les offsets loc se lisent avec StringTables (un regex naïf sur translated_strings.xml est décalé d'un).
+  ron-sim caribbean : auto-contrôle OK ; build SDL OK.
+- 2026-12-03 (diplomatie + raccourcis) : fenêtre diplo et négociation complétées (`drawDiploChat` : légende police 22,
+  journal de chat, saisie, boutons d'envoi ; colonne chat_state ; montants sur les boutons exiger / tribut ; titres
+  « Exiger » / « Tribut » / « Proposer : » / « Attaque mutuelle : » ; noms d'attaque tronqués). Chat personnalisé :
+  audience 4 + masque (Command.mask, GameEvent.o). `confirmDeclare` : war_blocked, verrou 0xe740, say_no_war.
+  Raccourcis : modificateurs de QUEUE et de rotation (GetKeyState). Options : libellés traduits. Captures FR
+  vérifiées (diplo, négociation avec offre). ron-sim caribbean 600 images : digest inchangé `86b41ab5410d35b4`.
+  .app reconstruit (package-mac.sh).
+- 2026-12-03 (bibliothèque + messages) : `options_disabled` codes 2 à 4 : code mort dans l'exe (seul Build passe le
+  test vslot 8, et son get_wallc renvoie le Build lui-même, donc l'état vslot 0x60 vaut toujours 0 ; vtables Unit
+  @b417d0, Build @b42174, Wall @b42cf8 vérifiées). Techs au-delà de l'âge de fin : comme l'original (update_visibility
+  ne cache que les boutons d'âge hors période ; les techs sont réparties par `techs_per_age` et `get_preq` retire leurs
+  prérequis d'âge) ; capture ceaging1 `--end-tech 3` vérifiée. Messages (décompilés `re/decomp/messages2`) : événements
+  22 (Build::activate : cité fondée, capitale déplacée, merveille finie / capturée / abandonnée), 23 (Build::train :
+  « $UNITTYPE0(s) créé(s). »), 24 (Build::do_queue : limite de population / caravanes, une fois par partie), 25
+  (recherche d'armes nucléaires des autres), et affichage des événements 5 / 6 (capitale perdue / reprise, mode
+  élimination 1). Noms de cités : City::generate_name @735c90 porté (liste <CITIES> des fichiers de nation dans
+  `Tribe::cities`, compteur partagé, LFSR 0x170 sur tribu + World.seed = `Game::world_seed`, « <nation> N » au-delà) ;
+  les cités fondées en partie n'avaient pas de nom. Test ronmap ceaging1 (`--spawn-build` merveille 526, cités 414) :
+  « Pyramides terminé(e) ! », « Cité de Cuenca fondée. », « Citoyen(s) créé(s). » (file de 25 citoyens, 700 images). ron-sim caribbean 600 images : A/B avec / sans ces changements
+  identique (`a845769a2431ef42`, auto-contrôle OK). Non faits : bulles de texte, sons d'unité S_CREATED, do_notice,
+  les ~50 autres sources (sorts d'espion, pause, abandon / déconnexion, victoire, guerre autorisée, attrition...).
+- 2026-12-03 (garnisons) : `Object::eject_contents` @64cd20 porté avec ses paramètres (`object_eject_contents(kill,
+  only_type, clear)`) : tout éjecter d'un bâtiment passe par l'éjection différée (`kEjecting`, une unité par image)
+  hors éditeur ; filtre par type (citoyens, plus la milice si les ordres sont gardés) ; « retour au travail » = ordres
+  gardés + repath, la milice lance le sort civil 659 (redevient citoyen) ; ordres effacés sinon ; occupant bloqué tué
+  si `kill` ; ordre STRAFE en sortant d'un aérodrome. `Group::action_eject_all` @710b40 : bases aériennes ignorées,
+  `back_to_work` = citoyens seulement avec leurs ordres, barges / transports vides détruits. La fin d'alerte de la
+  ville passe par ce chemin (le TODO du sort civil retiré). Le placement à la sortie était déjà fidèle
+  (`unit_come_out`). Test ceaging1 (`--alarm 0:2000@10 --alarm 0:2000@200`) : 5 citoyens à l'abri, tous ressortent
+  à f200, 3 reprennent les fermes ; 0:4 / 0:5 partent marcher loin vers le nord-ouest (non expliqué). Déterminisme OK ;
+  caribbean 600 images inchangé (`a845769a2431ef42`). Restent : branche capture (milice / autre ville), fin de transport.
+- 2026-12-04 (héros) : chariots de ravitaillement (liste Supplies @73ab50.., attrition, soins, in_supply), héros de
+  gouvernement (Sénat : apparition, conversion au changement de gouvernement, réapparition gov_hero_respawn × 15,
+  ville assimilée ; FILTER_GOV_HERO 23), vitesse de siège 0x162, repli de l'infanterie moderne, bouton de sort grisé
+  pendant le sort. Décompilés : `re/decomp/supplies`, `re/decomp/heroes5`. Tests : cemicrowars (find_supply trouve les
+  chariots du joueur 1 pendant le combat) ; europe `--starting-resources 12 --build 0:0,1,2,3@438@71400,50400` :
+  Despote formé à f1047 à l'achèvement du Sénat, devenu Monarque à f1967 (Monarchie finie), et avec
+  `--disband 0:344@2000` mort à f2000 puis Monarque reformé à f2449. Déterminisme OK (europe 3000 images
+  `cbcbc621b95fbbb2`) ; caribbean 600 images inchangé (`a845769a2431ef42`). Non testé : arm64 / x86_64.
+- 2026-12-04 : espions : sorts ciblés (`spells.cpp` : spell_get_range, spell_is_valid_target @6763c0, do_cast ciblé,
+  cast_bribe / counterintel / informer / sabotage, sniper ; `ron-sim --spell WHO:o@TWHO:TO[@FRAME]/TYPE`). Ciblage
+  Mac + SDL (`apps/shared` : `_targetSpell`, commandSpellAt, curseurs 0x1f / 0x21 / 0x3b / 0xc / 4, bouton enfoncé
+  pendant la visée). IA : think_spellcaster (humain : contre-espionnage auto des spéciaux ; ordinateur : espions
+  camouflés contre-espionnage puis corruption à 5x la portée, spéciaux tireur d'élite puis contre-espionnage),
+  use_spies / use_scouts, filtre 20 FILTER_SPELL_TARGET, `objects_find` (@65c6b0). Décompilés :
+  `re/decomp/spies`, `re/decomp/spies2`. Tests cemicrowars : tireur d'élite sur le général 1:57 (kill crédité),
+  corruption du général (passé à L0), contre-espionnage d'un espion ennemi à f187 (seulement avec un éclaireur
+  détecteur à côté : l'espion n'est pas détecteur), agent double sur 1:57 à f445. Europe 6000 images : l'espion IA
+  0:343 corrompt 4:41 (f1816) et 3:27 (f2328). Déterminisme : caribbean 600 inchangé (`a845769a2431ef42`), europe
+  3000 sans options `ace123221c6f4500` (avant IA espions : `a710aaee2f390ec4`), auto-contrôles OK. Reste ouvert :
+  un espion lancé sur une cible lointaine (base ennemie, ~12 000 unités) n'avance pas (chemin non trouvé ?).
+- 2026-12-04 (sauvegardes) : format v2 (`savegame.*`, v1 toujours lu) : `fillScriptInput` enregistre chaque image où il
+  change l'état d'interface lu par les scripts (sélection, commande armée, curseur, caméra, touches, rectangles,
+  avertissements de l'image ; par différences d'octets), plus les réponses is_on_screen dans l'ordre ;
+  `replayScriptInput` les rend au chargement. Test tut1 (sélection, zooms, regard, curseur ; sauvegarde f450) :
+  empreinte de script `30a74e78` identique après chargement, `f1339769` sans les entrées (v1). Empreinte de script
+  ajoutée à la ligne « state checksum » (ronmap --save / --load). Popups LAN : BasePop::exec décompilé
+  (`re/decomp/popup`), réponse locale comme l'original (question ouverte 2 de script-spec close). Temps de
+  chargement mesuré : europe 6 000 images en 5 s.
+- 2026-12-04 (héros) : pillage (`sim/plunder.*`, décompilés `re/decomp/heroes6`), THECITIZEN (assimilation 4x),
+  BuildData::attack, builtins plunder_* / *_plunder_scale, messages 26 / 27. Trace `RON_PLUNDER_TRACE=1`. Europe
+  8 000 images : 18 pillages de bâtiments (métal) et 1 de général (+100 richesse). Déterminisme : caribbean 600
+  inchangé (`a845769a2431ef42`), europe 3000 `d5c17fdb1ccf83ac` (avant : `ace123221c6f4500`, le pillage change la
+  partie), auto-contrôles OK, arm64 = x86_64 (europe 3000). Espion lointain : non reproduit (cemicrowars, cible à 17 700 ; europe, cible à 14 000 :
+  l'espion avance et suit sa cible). Assimilate et PILFER sans lanceur dans les règles livrées : non portés.
+- 2026-12-04 (sauvegardes, instantané) : `engine/sim/snapshot.*` : parcours de tout l'état (`snap::Ar`) : types
+  trivialement copiables en octets, conteneurs récursifs, `blob` = les octets d'une structure sauf ses membres non
+  triviaux listés (un champ trivial ajouté plus tard est pris sans rien changer), pointeurs exclus et reconstruits
+  (ptype, blocklist), `shared_ptr` partagés une fois puis par index (valeurs de script, nœuds XML), recherches de
+  chemin découpées (`SavedSearch`, nœuds par index dans pathfinder.cpp), tables de règles réécrites par les scripts
+  (own_rules), variables statiques et déclencheurs des scripts par fichier source. Non gardés : `Game::events`,
+  `local_play`, `ScriptInput` (rempli par l'interface à chaque image), statistiques des scripts. Sauvegarde v3 :
+  instantané zlib + `snapshot_layout` ; `MapRenderer::resumeFrom` l'applique (journaux d'entrées / popups / regards
+  et commandes repris tels quels, `finishResume` commun), sinon rejoue ; `App::makeGame` relance la partie et rejoue
+  si l'instantané ne se charge pas. `ron-sim --snap-at F` (instantané, partie neuve, chargement, re-sauvegarde
+  comparée octet à octet, puis la suite dans la partie chargée ; `RON_SNAP_TRACE=1` liste les décalages) ;
+  `ron-lan-sim` écrit et lit l'instantané (`RON_NO_SNAPSHOT=1` force le rejeu). Tests : re-sauvegarde identique et
+  empreintes identiques à la partie continue sur europe 3000 (`d5c17fdb1ccf83ac`, instantané à f1 et f1500) et 8000
+  (f5000), caribbean 600 (`a845769a2431ef42`), cemicrowars, cegeneral3, ceaging1, les 7 tutoriels ; ronmap
+  `--save`/`--load` : europe f3000 → f6000 `1f969832` / script `010c56d3`, tut1 f450 → f1200 `bb2c245f` / `2ef7f304`,
+  cemicrowars `2b8c9e04` (aussi sauvé en arm64, chargé en x86_64) ; LAN cemicrowars f600 → f1200 `1ef3529e` en sync
+  par instantané, par rejeu et en mixte (hôte rejeu, client instantané). Chargement europe f3000 : 1,4 s app comprise.
+  Instantané : 2 à 6 Mo, écrit en 1 à 3 ms. Exe Windows compilé.
+- 2026-12-04 (garnisons, bâtiments détruits) : décompilés `re/decomp/garrison3` (Object::close, kill_contents,
+  Build::swap_team, Unit::die_uber, is_special, in_a_building, is_peasant). Object::close : occupants d'un bâtiment
+  éjectés (`eject_contents(1, -1, 0, 1)`), ceux d'un transport ou d'un porte-avions tués (`object_kill_contents` :
+  come_out puis `unit_die_uber`) ; unité qui meurt dedans : `remove_from_inside`. Un bâtiment détruit continue
+  d'éjecter un occupant par image après sa mort (`build_process_ejection` appelé par objects_process_all sur les
+  bâtiments morts, l'emplacement reste tenu : +1 / -1 par image, comme Objects::process_all @65dce0). take_damage :
+  éjection quand dégâts >= PV, et alerte IA de la ville (ordinateur, get_diff > 1, bâtiment de collecte ou ville, pas
+  déjà en alerte : Group::action_alarm). Build::swap_team : silo vidé (kill_contents), autres occupants éjectés de
+  l'ancien bâtiment. Branche capture d'eject_contents portée (citoyens : milice si la lignée est recherchée, sinon
+  marche vers la cité amie la plus proche de la région) ; elle n'est atteinte que dans l'éditeur (tout appel avec
+  kill éjecte tout le monde, ce qu'un bâtiment diffère). Compteurs « dans un bâtiment » (Leader +0xa28..+0xa34 :
+  `garr_peasants / stable / special / barracks`) tenus par insert_inside / remove_from_inside, déduits des bonus
+  lakota et américain (economy-spec 3). `ron-sim --garrison WHO:o@TWHO:TO@F` ; `RON_GARRISON_TRACE=1` (éjections,
+  fermetures, occupants et compteurs toutes les 50 images). Tests : ceraiding1 `--disband 1:2031@500` : université
+  détruite à f757 avec 5 érudits, sortis un par image f758..f762 ; instantané pris à f759 (en pleine éjection) :
+  suite identique ; ceaging1 alerte : 5 citoyens comptés puis 0. Empreintes inchangées : caribbean 600
+  (`a845769a2431ef42`), europe 3000 (`d5c17fdb1ccf83ac`) et 8000 (`bc70f953c36f6432`), cemicrowars 1500
+  (`b94b217309ebc0dd`).
+- 2026-12-04 (garnisons, do_garrison) : `Unit::find_garrison_build` @605040 décompilé (`re/decomp/garrison3`) et
+  porté. do_garrison : une ville n'accepte que si elle est assimilée (race == propriétaire, sinon ligne 0x12048) et
+  au-dessus d'un dixième de ses PV (0x1205c) ; bâtiment plein avec un ordre « chercher » (+0x14, alarme) : ordre
+  reporté en tête vers le bâtiment de la ville le plus proche qui a de la place (find_garrison_build), sinon ligne
+  0x12070 ; territoire hostile : ligne 0x12084 (événements 19). La fin de transport d'eject_contents était déjà portée
+  dans `transport_unload` (TODO de garrison.cpp périmé) ; son test `get_army < 0` est fait (une unité de l'IA hors
+  armée reprend le groupe de sa barge) : europe 3000 passe à `191a8959aff05ec7` (la même partie sans ce test redonne
+  `d5c17fdb1ccf83ac`), instantané à f1500 identique. Inchangés : caribbean 600, cemicrowars 1500 ; ceraiding1 1500
+  `6d6b6e002095b992`.
+- 2026-12-04 (alarme) : Group::action_alarm @70ec30 relu : la collecte ne parcourt que les cases du cercle qui
+  appartiennent à la ville (`find_city_at`), y prend les citoyens sur la carte dans le rayon et, pour un bâtiment de
+  collecte (BuildType vslot 0x90), tous ses collecteurs citoyens (liste gather_down, sans test de distance) ; type
+  citoyen par tribe_can_type / get_graft. Fin d'alerte : les milices dans les bâtiments de la ville redeviennent
+  citoyens tout de suite (`SpellType::cast_civilian` @6704a0, décompilé dans `re/decomp/garrison3` et porté : type
+  d'origine `rare` ou citoyen de la tribu, current_upgrade, rapport de dégâts gardé, formation 9) puis sortent. Le
+  sort civil (659) n'était lancé par personne : il est branché dans do_cast (retour au travail des milices
+  d'eject_contents). Sons S_SOUND_ALARM / S_ALL_CLEAR : événement 28 (une fois par commande), joués par le front end
+  pour le joueur local. Tests : ceaging1 (milice 0:6 créée, mise en garnison, alerte f10 puis fin f200 : redevenue
+  citoyen et repartie) ; empreintes inchangées : caribbean 600, europe 3000 (`191a8959aff05ec7`), cemicrowars 1500,
+  ceraiding1 1500.

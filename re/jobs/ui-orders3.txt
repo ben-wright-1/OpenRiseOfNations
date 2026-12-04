@@ -1,0 +1,10 @@
+re/decomp/ui-orders3
+UnitTypeData::can_attack_ground
+UnitData::is_unpacking
+ObjectData::get_inside
+UnitOut::issue_advance.*
+GroupOut::issue_advance.*
+Options::do_advance.*
+.*::issue_attack_ground
+.*::issue_guard
+GroupOut::.*

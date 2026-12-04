@@ -1,0 +1,12 @@
+re/decomp/transport2
+Unit::set_new_location
+.*::.*[Bb]oat.*
+.*::.*[Ee]mbark.*
+.*::.*[Tt]ransform.*
+Unit::go_inside
+Unit::come_out
+Unit::do_cast
+Unit::start_cast
+Group::action_eject_all
+Unit::eject.*
+.*::.*transport.*

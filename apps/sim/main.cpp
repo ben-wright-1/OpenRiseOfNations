@@ -4,7 +4,7 @@
 // Usage: ron-sim <game dir> <scenario.scx> [--frames N] [--seed S] [--list]
 //                [--move WHO:o1,o2,...@X,Y[@FRAME][/form][%queue]]... [--halt WHO:o1,...@FRAME]...
 //                [--form WHO:o1,...@FRAME/form[,rotate]]... [--attack WHO:o1,...@TWHO:TO[@FRAME][%queue]]...
-//                [--dump-every K] [--digest-every K] [--combat-every K] [--quiet] [--no-selfcheck] [--anims] [--no-art]
+//                [--dump-every K] [--digest-every K] [--combat-every K] [--snap-at F] [--quiet] [--no-selfcheck] [--anims] [--no-art]
 //                [--reveal N] [--fog WHO] [--fog-check]
 //                [--build WHO:o1,..@TYPE@X,Y[@FRAME][%queue]]... [--queue WHO:b1,..@TYPE[*N][@FRAME]]...
 //                [--research ...(= --queue)] [--rally WHO:b1,..@X,Y[@FRAME][/action]]... [--swarm WHO:o1,..@TWHO:TO[@FRAME][/order]]...
@@ -42,6 +42,7 @@
 // fog map of that seat at the end; --fog-check verifies at every refresh (frame % 100 == 33) that the stale trail of
 // moving units is cleared and stationary areas survive. --dump prints the circle / ring tables or every stamp range
 // in the format of `node re/tools/los-ref.mjs dump circle|ring|stamps` (diff them).
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -56,6 +57,8 @@
 #include <vector>
 
 #include "assets/scenario.hpp"
+#include "sim/trig.hpp"
+#include "sim/air.hpp"
 #include "sim/anim_assets.hpp"
 #include "sim/combat.hpp"
 #include "sim/commands.hpp"
@@ -63,6 +66,8 @@
 #include "sim/ai.hpp"
 #include "sim/production.hpp"
 #include "sim/game.hpp"
+#include "sim/garrison.hpp"
+#include "sim/snapshot.hpp"
 #include "sim/guys.hpp"
 #include "sim/rules.hpp"
 #include "sim/script_host.hpp"
@@ -75,7 +80,7 @@ using namespace ron::sim;
 
 struct Script {
 	enum Kind { Move, Halt, Form, Attack, Build, Queue, Rally, Swarm, Disband, Unqueue, Gather, CityGather, Buy, Sell,
-		        Tribute, Respond, Peasants, Select, Option } kind = Move;
+		        Tribute, Respond, Peasants, Select, Option, Spell, Patrol, AttackTo, Explore, Alarm, Guard, Follow, Garrison, AttackGround, SetTransport, Disembark, Spawn, StopSpell } kind = Move;
 	int32_t who = 0;
 	std::vector<int32_t> objs;
 	int32_t x = 0, y = 0, frame = 0, form = -1, queue = 2, rotate = 0;
@@ -184,6 +189,7 @@ Script parse_attack(const std::string& a) {
 // --rally WHO:b1,b2@X,Y[@FRAME][/action]       rally point (GATHER_POINT; X < 0 clears)
 // --swarm WHO:o1@TWHO:TO[@FRAME][/order]       SWARM_AROUND: build (6) or repair (13) a building
 // --disband WHO:o1[@FRAME]                     DISBAND (units die, sites are cancelled, buildings demolish)
+// --spell WHO:o1,..[@FRAME]/TYPE               SPELL (the group casts spell TYPE, e.g. 635 ambush, 636 forced march)
 // --unqueue WHO:b@INDEX[@FRAME]                UNQUEUE (index -1 = last)
 std::vector<std::string> split(const std::string& s, char c) {
 	std::vector<std::string> v;
@@ -222,7 +228,7 @@ Script parse_prod(Script::Kind kind, const std::string& a) {
 	};
 	size_t next = 1;
 	switch (kind) {
-	case Script::Build:
+	case Script::Build: case Script::Spawn:
 		if (parts.size() < 3) throw std::runtime_error("bad --build " + a);
 		s.type = parts[1];
 		xy(parts[2]);
@@ -241,12 +247,18 @@ Script parse_prod(Script::Kind kind, const std::string& a) {
 		break;
 	}
 	case Script::Rally:
-		if (parts.size() < 2) throw std::runtime_error("bad --rally " + a);
+	case Script::Patrol:
+	case Script::AttackTo:
+	case Script::AttackGround: case Script::Disembark:
+		if (parts.size() < 2) throw std::runtime_error("bad --rally / --patrol / --attack-to " + a);
 		xy(parts[1]);
 		next = 2;
 		break;
+	case Script::Guard:
+	case Script::Follow:
+	case Script::Garrison:
 	case Script::Swarm: {
-		if (parts.size() < 2) throw std::runtime_error("bad --swarm " + a);
+		if (parts.size() < 2) throw std::runtime_error("bad --swarm / --guard / --follow " + a);
 		const size_t c2 = parts[1].find(':');
 		if (c2 == std::string::npos) throw std::runtime_error("bad --swarm target " + a);
 		s.twho = int32_t(std::strtol(parts[1].substr(0, c2).c_str(), nullptr, 0));
@@ -254,6 +266,14 @@ Script parse_prod(Script::Kind kind, const std::string& a) {
 		next = 2;
 		break;
 	}
+	case Script::Spell:  // optional target TWHO:TO
+		if (parts.size() >= 2 && parts[1].find(':') != std::string::npos) {
+			const size_t c2 = parts[1].find(':');
+			s.twho = int32_t(std::strtol(parts[1].substr(0, c2).c_str(), nullptr, 0));
+			s.to = int32_t(std::strtol(parts[1].c_str() + c2 + 1, nullptr, 0));
+			next = 2;
+		}
+		break;
 	case Script::Unqueue:
 		if (parts.size() < 2) throw std::runtime_error("bad --unqueue " + a);
 		s.num = int32_t(std::strtol(parts[1].c_str(), nullptr, 0));
@@ -608,6 +628,7 @@ struct FogOpts {
 	bool scripts = true;              // --no-scripts: no scenario / general powers / AI production scripts
 	bool script_log = false;          // --script-log: script run-time messages and prints
 	std::string scenario_path;        // the scenario file (the scenario script is <dir>/<base>.bhs)
+	int32_t snap_at = -1;             // --snap-at F: after frame F, snapshot the game and go on in a fresh one loaded from it
 };
 
 // The presentation queue of the scenario builtins (sim/script_ui.hpp), printed as it fills (--script-log).
@@ -1160,6 +1181,9 @@ void print_new_units(const Game& g, const std::array<uint16_t, kNumLeaders>& ini
 // oil), defeats, victories, game over, capital loss / recapture.
 void print_event(const Game& g, const GameEvent& e) {
 	switch (e.kind) {
+	case 9:
+		std::printf("  f%-5d ATTACK WARNING L%d by L%d: string %d at (%d, %d) city %d\n", e.frame, e.who, e.other, e.value, e.x, e.y, e.city);
+		break;
 	case 1: {
 		const Build* nb = e.o2 >= 0 ? g.build(e.who, e.o2) : nullptr;
 		std::printf("  f%-5d CITY CAPTURED L%d:%d -> L%d:%d (%s, city %d, damage %d/%d) buildings swapped %d closed %d "
@@ -1178,6 +1202,15 @@ void print_event(const Game& g, const GameEvent& e) {
 	case 5: std::printf("  f%-5d CAPITAL LOST L%d (held by L%d)\n", e.frame, e.who, e.other); break;
 	case 6: std::printf("  f%-5d CAPITAL RECAPTURED L%d\n", e.frame, e.who); break;
 	case 7: std::printf("  f%-5d BUILDING CAPTURED L%d:%d -> L%d:%d\n", e.frame, e.other, e.o, e.who, e.o2); break;
+	case 10: std::printf("  f%-5d MEET L%d met L%d\n", e.frame, e.who, e.other); break;
+	case 11: std::printf("  f%-5d DIPLO L%d / L%d: %d -> %d\n", e.frame, e.who, e.other, e.o, e.value); break;
+	case 12: std::printf("  f%-5d ALLY DIPLO L%d follows vs L%d: %d\n", e.frame, e.who, e.other, e.value); break;
+	case 13: std::printf("  f%-5d EXPLORATION L%d: +%d good %d\n", e.frame, e.who, e.o, e.value); break;
+	case 14: std::printf("  f%-5d ATTRITION WARNING L%d in L%d land\n", e.frame, e.who, e.other); break;
+	case 15: std::printf("  f%-5d PLANE OUT OF FUEL L%d\n", e.frame, e.who); break;
+	case 16: std::printf("  f%-5d CITY ASSIMILATED L%d city %d\n", e.frame, e.who, e.value); break;
+	case 17: std::printf("  f%-5d CITY UPGRADED L%d city %d -> %s\n", e.frame, e.who, e.value, type_name(g, e.o).c_str()); break;
+	case 18: std::printf("  f%-5d CARAVAN L%d at L%d city %d: +%d\n", e.frame, e.who, e.other, e.value, e.o); break;
 	default: break;
 	}
 }
@@ -1185,18 +1218,22 @@ void print_event(const Game& g, const GameEvent& e) {
 RunResult run(const ron::GameFiles& files, const ron::Scenario& sc, const Rules& rules, const AnimSource* anims,
               uint32_t seed, int32_t frames, const std::vector<Script>& scripts, int32_t dump_every,
               int32_t digest_every, bool print, const FogOpts& fo, int32_t combat_every = 0, int32_t prod_every = 0) {
-	auto g = std::make_unique<Game>();
-	g->anims = anims;
-	if (fo.reveal >= 0) g->info.reveal_map = uint8_t(fo.reveal);
-	if (fo.starting_resources >= 0) g->info.starting_resources = uint8_t(fo.starting_resources);
-	if (fo.difficulty >= 0) g->info.difficulty = uint8_t(fo.difficulty);
-	g->load(files, sc, rules, seed);
-	size_t ev_seen = g->events.size();
 	ScriptLoadReport srep;
-	if (fo.scripts) {
-		srep = script_host_load(*g, files, fo.scenario_path, sc);
-		g->scripts->verbose = fo.script_log;
-	}
+	auto make_game = [&]() {
+		auto ng = std::make_unique<Game>();
+		ng->anims = anims;
+		if (fo.reveal >= 0) ng->info.reveal_map = uint8_t(fo.reveal);
+		if (fo.starting_resources >= 0) ng->info.starting_resources = uint8_t(fo.starting_resources);
+		if (fo.difficulty >= 0) ng->info.difficulty = uint8_t(fo.difficulty);
+		ng->load(files, sc, rules, seed);
+		if (fo.scripts) {
+			srep = script_host_load(*ng, files, fo.scenario_path, sc);
+			ng->scripts->verbose = fo.script_log;
+		}
+		return ng;
+	};
+	auto g = make_game();
+	size_t ev_seen = g->events.size();
 	FogCheck fc;
 	CommandManager cm;
 	RunResult rr;
@@ -1256,6 +1293,77 @@ RunResult run(const ron::GameFiles& files, const ron::Scenario& sc, const Rules&
 				cm.issue_swarm_around(*g, s.objs, s.to, s.twho, s.order, QueuePos(s.queue));
 			} else if (s.kind == Script::Disband) {
 				cm.issue_disband(*g, s.objs, s.objs.size() > 1);
+			} else if (s.kind == Script::Patrol || s.kind == Script::AttackTo) {
+				// Aircraft and their bases patrol with LAUNCH_PATROL (opcode 11), as the interface sends it.
+				bool air = false;
+				for (int32_t o : s.objs) {
+					const Object* ob = g->object(s.who, o);
+					if (ob && ((ob->is_unit && unit_is_plane(*static_cast<const Unit*>(ob))) || (!ob->is_unit && num_aircraft_limit(*g, *ob) > 0)))
+						air = true;
+				}
+				if (s.kind == Script::Patrol && air) cm.issue_launch_patrol(*g, s.objs, s.x, s.y);
+				else if (s.kind == Script::Patrol) cm.issue_patrol(*g, s.objs, s.x, s.y);
+				else cm.issue_move_to(*g, s.objs, s.x, s.y, kQueueNew, -1, false, 0, kAttackTo);
+				if (print) std::printf("  f%-5d %s (%d, %d) by %d:%d%s\n", g->frame, s.kind == Script::Patrol ? "PATROL" : "ATTACK_TO",
+				                       s.x, s.y, s.who, s.objs.empty() ? -1 : s.objs[0], s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::Guard || s.kind == Script::Follow || s.kind == Script::Garrison) {
+				if (s.kind == Script::Guard) cm.issue_guard(*g, s.objs, s.to, s.twho);
+				else if (s.kind == Script::Garrison) cm.issue_garrison(*g, s.objs, s.to, s.twho);
+				else cm.issue_follow(*g, s.objs, s.to, s.twho);
+				if (print) std::printf("  f%-5d %s %d:%d by %d:%d%s\n", g->frame,
+				                       s.kind == Script::Guard ? "GUARD" : s.kind == Script::Garrison ? "GARRISON" : "FOLLOW",
+				                       s.twho, s.to, s.who, s.objs.empty() ? -1 : s.objs[0], s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::AttackGround) {
+				cm.issue_attack_ground(*g, s.objs, s.x, s.y);
+				if (print) std::printf("  f%-5d ATTACK_GROUND (%d, %d) by %d:%d%s\n", g->frame, s.x, s.y, s.who,
+				                       s.objs.empty() ? -1 : s.objs[0], s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::Spawn) {
+				// Test only (not a command): Objects::init_unit of the type at (x, y).
+				const int32_t t = find_type(*g, s.type);
+				int32_t o = -1;
+				if (t >= kBuilds) {
+					// A finished building (Objects::init_build + Build::activate, as the AI places).
+					o = init_build_site(*g, s.who, t, s.x, s.y, false, -1);
+					if (o >= 0) build_activate_full(*g, *g->build(s.who, o), false, true, false);
+				} else if (t >= 0) {
+					o = init_unit(*g, s.who, t, s.x, s.y);
+					// A plane spawned on a base of its owner goes inside it.
+					Unit* u = o >= 0 ? g->unit(s.who, o) : nullptr;
+					if (u && unit_is_plane(*u)) {
+						for (const auto& b : g->objects[size_t(s.who)].builds)
+							if (b && b->alive() && can_carry_plane(*g, *b, *u) && vector_dist(b->x - s.x, b->y - s.y) < 0x600) {
+								unit_go_inside(*g, *u, b->o, b->who);
+								break;
+							}
+					}
+				}
+				if (print) std::printf("  f%-5d SPAWN %s -> %d:%d at (%d, %d)\n", g->frame, s.type.c_str(), s.who, o, s.x, s.y);
+				if (t >= 0 && t < kBuilds && o >= 0) rr.tracked.push_back({s.who, o, s.x, s.y, s.x, s.y, -1, s.frame, 0, s.x, s.y, 0});
+			} else if (s.kind == Script::SetTransport) {
+				cm.issue_set_transport(*g, s.objs, s.action != 0);
+				if (print) std::printf("  f%-5d SET_TRANSPORT %d by %d:%d%s\n", g->frame, s.action, s.who,
+				                       s.objs.empty() ? -1 : s.objs[0], s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::Disembark) {
+				cm.issue_set_transport(*g, s.objs, true);
+				cm.issue_move_to(*g, s.objs, s.x, s.y, kQueueNew, -1, false, 0, 1, -1, true);
+				if (print) std::printf("  f%-5d DISEMBARK (%d, %d) by %d:%d%s\n", g->frame, s.x, s.y, s.who,
+				                       s.objs.empty() ? -1 : s.objs[0], s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::StopSpell) {
+				cm.issue_stop_spell(*g, s.objs);
+				if (print) std::printf("  f%-5d STOP_SPELL by %d:%d%s\n", g->frame, s.who, s.objs.empty() ? -1 : s.objs[0],
+				                       s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::Alarm) {
+				cm.issue_alarm(*g, s.objs);
+				if (print) std::printf("  f%-5d ALARM by %d:%d%s\n", g->frame, s.who, s.objs.empty() ? -1 : s.objs[0],
+				                       s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::Explore) {
+				cm.issue_unitmask(*g, s.objs, umask::kAutoExplore, true);
+				if (print) std::printf("  f%-5d AUTO_EXPLORE by %d:%d%s\n", g->frame, s.who, s.objs.empty() ? -1 : s.objs[0],
+				                       s.objs.size() > 1 ? "+" : "");
+			} else if (s.kind == Script::Spell) {
+				cm.issue_spell(*g, s.objs, s.action, s.to, s.twho);
+				if (print) std::printf("  f%-5d SPELL %s (%d) by %d:%d%s\n", g->frame, type_name(*g, s.action).c_str(),
+				                       s.action, s.who, s.objs.empty() ? -1 : s.objs[0], s.objs.size() > 1 ? "+" : "");
 			} else if (s.kind == Script::Unqueue) {
 				for (int32_t o : s.objs) cm.issue_unqueue(*g, o, s.num);
 			} else if (s.kind == Script::Gather) {
@@ -1296,6 +1404,48 @@ RunResult run(const ron::GameFiles& files, const ron::Scenario& sc, const Rules&
 			cm.process_turn(*g);
 		}
 		g->do_frame();
+		if (print && std::getenv("RON_GARRISON_TRACE") && g->frame % 50 == 0) {
+			for (int32_t w = 0; w < 8; w++) {
+				const Leader& L = g->leaders[size_t(w)];
+				if (L.garr_peasants || L.garr_stable || L.garr_special || L.garr_barracks)
+					std::printf("  f%-5d IN BUILDINGS L%d: citizens %d stable %d special %d barracks %d\n", g->frame, w,
+					            L.garr_peasants, L.garr_stable, L.garr_special, L.garr_barracks);
+			}
+			for (int32_t w = 0; w < 8; w++)
+				for (int32_t o = kBuildBase; o < g->objects[size_t(w)].build_mark; o++) {
+					const Build* b = g->build(w, o);
+					if (b && b->inside_down >= 0)
+						std::printf("  f%-5d INSIDE %d:%d holds %d%s\n", g->frame, w, o, object_num_inside(*g, *b, true),
+						            b->alive() ? "" : " (destroyed)");
+				}
+		}
+		if (print && g->frame == fo.snap_at) {
+			const auto t0 = std::chrono::steady_clock::now();
+			const std::vector<uint8_t> snap = ron::sim::snapshot_save(*g);
+			const auto t1 = std::chrono::steady_clock::now();
+			auto ng = make_game();
+			const auto t2 = std::chrono::steady_clock::now();
+			std::string err;
+			if (!ron::sim::snapshot_load(*ng, snap, &err)) {
+				std::printf("snapshot: load failed: %s\n", err.c_str());
+				std::exit(1);
+			}
+			const auto t3 = std::chrono::steady_clock::now();
+			const bool same = ron::sim::snapshot_save(*ng) == snap;
+			auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+			std::printf("snapshot at frame %d: %zu bytes, save %.1f ms, fresh game %.1f ms, load %.1f ms, re-save %s\n",
+			            g->frame, snap.size(), ms(t0, t1), ms(t1, t2), ms(t2, t3), same ? "identical" : "DIFFERENT");
+			if (!same) {
+				const std::vector<uint8_t> again = ron::sim::snapshot_save(*ng);
+				size_t k = 0;
+				while (k < snap.size() && k < again.size() && snap[k] == again[k]) k++;
+				std::printf("snapshot: first difference at byte %zu of %zu / %zu (RON_SNAP_TRACE=1 lists the fields' offsets)\n", k,
+				            snap.size(), again.size());
+				std::exit(1);
+			}
+			ng->events = g->events;
+			g = std::move(ng);
+		}
 		if (print) {
 			for (; ev_seen < g->events.size(); ev_seen++) print_event(*g, g->events[ev_seen]);
 			if (fo.script_log) print_script_events(*g, script_seq, objectives_seen, objectives_done);
@@ -1347,10 +1497,22 @@ RunResult run(const ron::GameFiles& files, const ron::Scenario& sc, const Rules&
 				const Unit* u = g->unit(t.who, t.o);
 				if (!u) continue;
 				const Order* f0 = u->front();
-				std::printf("  f%-5d %d:%-4d (%6d,%6d) a=%08x order=%d tgt=%d:%d path=%zu anim=%d collide=%d dmg=%d%s\n",
+				std::printf("  f%-5d %d:%-4d (%6d,%6d) a=%08x order=%d tgt=%d:%d path=%zu anim=%d collide=%d dmg=%d%s",
 				            g->frame, t.who, t.o, u->x, u->y, u->angle, int(u->order_type()), f0 ? f0->whom : -1,
 				            f0 ? f0->ox : -1, u->path.size(), u->guys.empty() ? -1 : int(u->guys[0].cur_anim),
-				            int(u->collide), u->damage, u->alive() ? "" : " DEAD");
+				            int(u->collide), u->damage, !u->alive() ? " DEAD" : u->on_map() ? "" : " inside");
+				if (u->ptype->domain == 2)  // aircraft: height, bank / pitch, fuel used, returning
+					std::printf(" z=%d roll=%.0f pitch=%.0f fuel=%d%s", u->guys.empty() ? u->z : u->guys[0].z,
+					            u->guys.empty() ? 0.0 : double(u->guys[0].roll), u->guys.empty() ? 0.0 : double(u->guys[0].pitch),
+					            int(u->mana_burn), f0 && f0->started && (f0->type == kAirPatrol || f0->type == kStrafe) ? " RTB" : "");
+				std::printf("\n");
+				if (u->alive() && !u->on_map()) {
+					const Unit* c = g->unit(u->inside_up_who, u->inside_up);  // a carrying unit (transport barge)
+					if (c && c->alive())
+						std::printf("         in %d:%-4d %-12s (%6d,%6d) order=%d path=%zu hits=%d speed=%d masks2=%x\n", c->who, c->o,
+						            to_utf8(c->ptype->name).c_str(), c->x, c->y, int(c->order_type()), c->path.size(),
+						            int(c->myhits), int(c->myspeed), unsigned(c->unit_masks2));
+				}
 			}
 		}
 	}
@@ -1371,6 +1533,14 @@ RunResult run(const ron::GameFiles& files, const ron::Scenario& sc, const Rules&
 		if (prod_every > 0) {
 			print_production(*g, true);
 			print_new_units(*g, rr.initial_uids);
+		}
+		for (int32_t w = 0; w < 8; w++) {  // decoys alive (Create Decoys)
+			int32_t n = 0, first = -1;
+			for (int32_t o = 0; o < g->objects[size_t(w)].unit_mark; o++) {
+				const Unit* u = g->unit(w, o);
+				if (u && u->alive() && (u->unit_masks & umask::kDecoy)) n++, first = first < 0 ? o : first;
+			}
+			if (n) std::printf("decoys of %d: %d units (first %d:%d)\n", w, n, w, first);
 		}
 		std::printf("final frame %d tick %d rng %08x digest %016llx\n", g->frame, g->tick, g->rng.seed(),
 		            (unsigned long long)rr.digests.back());
@@ -1469,6 +1639,19 @@ int main(int argc, char** argv) {
 			else if (std::strcmp(argv[i], "--rally") == 0) scripts.push_back(parse_prod(Script::Rally, argv[i + 1]));
 			else if (std::strcmp(argv[i], "--swarm") == 0) scripts.push_back(parse_prod(Script::Swarm, argv[i + 1]));
 			else if (std::strcmp(argv[i], "--disband") == 0) scripts.push_back(parse_prod(Script::Disband, argv[i + 1]));
+			else if (std::strcmp(argv[i], "--patrol") == 0) scripts.push_back(parse_prod(Script::Patrol, argv[i + 1]));  // WHO:o@X,Y@FRAME
+			else if (std::strcmp(argv[i], "--attack-to") == 0) scripts.push_back(parse_prod(Script::AttackTo, argv[i + 1]));
+			else if (std::strcmp(argv[i], "--garrison") == 0) scripts.push_back(parse_prod(Script::Garrison, argv[i + 1]));  // WHO:o1,o2@TWHO:TO@FRAME
+			else if (std::strcmp(argv[i], "--guard") == 0) scripts.push_back(parse_prod(Script::Guard, argv[i + 1]));  // WHO:o@TWHO:TO@FRAME
+			else if (std::strcmp(argv[i], "--follow") == 0) scripts.push_back(parse_prod(Script::Follow, argv[i + 1]));
+			else if (std::strcmp(argv[i], "--attack-ground") == 0) scripts.push_back(parse_prod(Script::AttackGround, argv[i + 1]));  // WHO:o@X,Y@FRAME
+			else if (std::strcmp(argv[i], "--spawn") == 0) scripts.push_back(parse_prod(Script::Spawn, argv[i + 1]));  // WHO:0@TYPE@X,Y@FRAME (test only)
+			else if (std::strcmp(argv[i], "--set-transport") == 0) scripts.push_back(parse_prod(Script::SetTransport, argv[i + 1]));  // WHO:o@FRAME/flag
+			else if (std::strcmp(argv[i], "--disembark") == 0) scripts.push_back(parse_prod(Script::Disembark, argv[i + 1]));  // WHO:o@X,Y@FRAME
+			else if (std::strcmp(argv[i], "--stop-spell") == 0) scripts.push_back(parse_prod(Script::StopSpell, argv[i + 1]));  // WHO:o@FRAME
+			else if (std::strcmp(argv[i], "--alarm") == 0) scripts.push_back(parse_prod(Script::Alarm, argv[i + 1]));  // WHO:o@FRAME
+			else if (std::strcmp(argv[i], "--explore") == 0) scripts.push_back(parse_prod(Script::Explore, argv[i + 1]));  // WHO:o@FRAME
+			else if (std::strcmp(argv[i], "--spell") == 0) scripts.push_back(parse_prod(Script::Spell, argv[i + 1]));
 			else if (std::strcmp(argv[i], "--unqueue") == 0) scripts.push_back(parse_prod(Script::Unqueue, argv[i + 1]));
 			else if (std::strcmp(argv[i], "--gather") == 0) scripts.push_back(parse_prod(Script::Gather, argv[i + 1]));
 			else if (std::strcmp(argv[i], "--city-gather") == 0) scripts.push_back(parse_prod(Script::CityGather, argv[i + 1]));
@@ -1526,6 +1709,7 @@ int main(int argc, char** argv) {
 		if (const char* ae = arg_value(argc, argv, "--ai-every")) fo.ai_every = int32_t(std::strtol(ae, nullptr, 0));
 		if (const char* sr = arg_value(argc, argv, "--starting-resources"))
 			fo.starting_resources = int32_t(std::strtol(sr, nullptr, 0));
+		if (const char* sa = arg_value(argc, argv, "--snap-at")) fo.snap_at = int32_t(std::strtol(sa, nullptr, 0));
 		if (const char* df = arg_value(argc, argv, "--difficulty")) fo.difficulty = int32_t(std::strtol(df, nullptr, 0));
 		fo.scripts = !has_flag(argc, argv, "--no-scripts");
 		fo.script_log = has_flag(argc, argv, "--script-log");

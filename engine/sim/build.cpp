@@ -4,6 +4,7 @@
 #include <algorithm>
 
 #include "sim/combat.hpp"
+#include "sim/heroes.hpp"
 #include "sim/economy.hpp"
 #include "sim/fog.hpp"
 #include "sim/groups.hpp"
@@ -465,6 +466,7 @@ int32_t init_build_site(Game& g, int32_t who, int32_t type, int32_t x, int32_t y
 	}
 	// ObjectData::can_carry(AIR): buildings holding aircraft. TODO(air): the carry tests of airbases.
 	if (type_is(*b.ptype, ptype::kAirbase)) b.build_masks |= bmask::kHoldsAir | bmask::kRepeatAir;
+	if (type_is(*b.ptype, ptype::kMissileSilo)) b.build_masks |= bmask::kHoldsAir;
 	return o;
 }
 
@@ -682,8 +684,12 @@ void build_activate_full(Game& g, Build& b, bool loading, bool msg, bool count) 
 		} else if (is_t(g, t, ptype::kMarket)) {
 			if (ct) ct->city_flags |= cityflag::kHasMarket;
 		} else if (is_t(g, t, ptype::kSenate)) {
-			// TODO(gov heroes): the government hero spawn (train(get_gov_hero) when none is near and
-			// gov_hero_frame <= frame); needs ObjectsData::find_unit with FILTER_GOV_HERO.
+			// The government hero: trained when the leader has had one (gov_hero_frame >= 0), none is alive and its
+			// respawn time has come.
+			if (l.gov_hero_frame >= 0 && !loading && find_gov_hero(g, b.x, b.y, who) < 0 && l.gov_hero_frame <= g.frame) {
+				const int32_t h = get_gov_hero(g, who);
+				if (h >= 0) build_train(g, b, h);
+			}
 			if (in_city && !loading) {
 				l.senates_built++;
 				int32_t c = -1, w = -1;
@@ -703,6 +709,8 @@ void build_activate_full(Game& g, Build& b, bool loading, bool msg, bool count) 
 						ct->founder = int8_t(who);
 						const int32_t wx = wcoord_of(b.x), wy = wcoord_of(b.y);
 						if (g.world.in_w(wx, wy) && g.world.w(wx, wy).region >= 0) regions_fix_all_borders(g);
+						// "The Capital has moved to $CITYNAME0." (o = 1: the second capital of tribe bonus 0x17)
+						if (msg) game_notice(g, 22, who, 2, tb(g, who, 0x17) ? 1 : 0, b.x, b.y, b.city);
 					}
 				}
 			}
@@ -741,6 +749,7 @@ void build_activate_full(Game& g, Build& b, bool loading, bool msg, bool count) 
 		if (first) ct.city_flags |= cityflag::kCapital | cityflag::kOriginalCapital;
 		else if (second_cap) ct.city_flags |= cityflag::kCapital;
 		calc_pop_cap(g, who);
+		if (!loading && msg) game_notice(g, 22, who, 1, b.type, b.x, b.y, idx);  // "City of $CITYNAME0 founded."
 	}
 	if (b.city >= 0) city_regen_roads(g, who, b.city);
 	if (type_is(*b.ptype, ptype::kFortX)) {
@@ -794,6 +803,7 @@ void build_activate_full(Game& g, Build& b, bool loading, bool msg, bool count) 
 				Build* ob = g.build(w, o);
 				if (!ob || !ob->alive() || (ob->flags & objflag::kActive) || ob->type != b.type) continue;
 				if (ob == &b) continue;
+				game_notice(g, 22, w, 5, ob->type, ob->x, ob->y);  // "Wonder construction abandoned: $WONDERNAME0!"
 				build_disband(g, *ob, true);
 			}
 		}
@@ -811,6 +821,8 @@ void build_activate_full(Game& g, Build& b, bool loading, bool msg, bool count) 
 		// TODO(spec 5.13.4): the free techs of Hanging Gardens / Colosseum / Liberty / Red Fort / Tikal and the
 		// Forbidden City capital clock.
 		l.flags |= leaderflag::kCalcUnitStats;
+		// "$WONDERNAME0 finished / captured!" (owner) or "$LEADER0 has finished / captured a wonder" (others).
+		if (msg) game_notice(g, 22, who, loading ? 4 : 3, b.type, b.x, b.y);
 	}
 	l.flags |= leaderflag::kCalcWallStats;
 	if (type_is(*b.ptype, ptype::kDock)) check_transport(g, who);

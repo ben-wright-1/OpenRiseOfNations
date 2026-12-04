@@ -1291,12 +1291,24 @@ bool do_transporting(Game& g, Army& A) {  // @6f4690
 	return true;
 }
 
-// use_generals / use_spies / use_scouts @6f4c30 / @6f4af0 / @6f49a0: the first active member of the kind whose
-// think_spellcaster returns non-zero ends the walk. TODO(spells): Unit::think_spellcaster (casting is not simulated).
+// use_generals / use_spies / use_scouts @6f4c30 / @6f4af0 / @6f49a0: the first active member of the kind (heroes,
+// SPY type, special units) whose think_spellcaster returns non-zero ends the walk over the army's groups.
 void use_casters(Game& g, Army& A, int32_t kind) {
-	(void)g;
-	(void)A;
-	(void)kind;
+	for (int32_t i = 0; i < A.num_groups; i++) {
+		const int32_t gi = A.list[size_t(i)];
+		if (gi < 0) continue;
+		const Group& gr = g.groups.g[size_t(gi)];
+		for (int32_t k = 0; k < gr.num; k++) {
+			const int32_t o = gr.list[size_t(k)];
+			if (o < 0) continue;
+			Unit* u = g.unit(A.who, o);
+			if (!u || !u->alive()) continue;
+			const bool pick = kind == 0   ? (u->ptype->unit_flags2 & 0x20) != 0
+			                  : kind == 1 ? type_is(*u->ptype, ptype::kSpy)
+			                              : (u->ptype->unit_flags2 & 0x10) != 0;
+			if (pick && think_spellcaster(g, *u)) return;
+		}
+	}
 }
 
 // ---------------------------------------------------------------- Army::process (12.2)
@@ -1578,6 +1590,11 @@ void armies_diplo_change(Game& g, int32_t who) {  // @6f30f0
 	for (Army& A : g.armies[size_t(who)]) {
 		if (A.valid) army_process(g, A, 1);
 	}
+}
+
+void army_add_unit(Game& g, int32_t who, int32_t army, int32_t o) {
+	if (who < 0 || who >= 8 || army < 0 || army >= 16) return;
+	add_unit(g, g.armies[size_t(who)][size_t(army)], o);
 }
 
 int32_t object_get_army(const Game& g, const Unit& u) {  // @649d70

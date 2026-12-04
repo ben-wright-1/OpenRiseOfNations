@@ -47,7 +47,7 @@ constexpr uint32_t kDecoy = 0x1, kFacing = 0x2, kInCombat = 0x4, kPathClear = 0x
 }
 // UnitMask2 (Unit.unit_masks2)
 namespace umask2 {
-constexpr uint32_t kUnderAttack = 0x1, kAttackCivies = 0x4, kNewJam = 0x8, kHoldAnim = 0x10, kKeepTarget = 0x100,
+constexpr uint32_t kUnderAttack = 0x1, kAttackCivies = 0x4, kNewJam = 0x8, kHoldAnim = 0x10, kKeepTarget = 0x100, kMarineBarge = 0x200,
                    kMarines = 0x800, kAntipaterEntr = 0x1000, kDisableTransport = 0x2000, kMoveInForest = 0x4000,
                    kPassiveCloak = 0x8000, kTheCeo = 0x10000, kMarineEntrench = 0x20000, kAttritionSafe = 0x40000;
 }
@@ -133,6 +133,24 @@ struct Order {
 	// started +0x1c, loaded +0x20, uid2 +0x24.
 	int32_t started = 0, loaded = 0;
 	uint16_t uid2 = 0xffff;
+
+	// SpellOrder (CAST_SPELL; heroes-spec 2): target ox / whom / uid and x / y above, paid +0x1c, spell type +0x20.
+	int32_t paid = 0, spell = -1;
+
+	// GroupPatrolOrder (GROUP_PATROL; Unit::add_patrol_order @5e4560): the waypoint Coords (+0x4 / +0x20 arrays) and
+	// the current waypoint (+0x3c). The leader / move id / slot use the GroupOrder fields oxx, whose, id, in_group.
+	std::vector<int32_t> wp_x, wp_y;
+	int32_t wp_index = 0;
+
+	// GuardOrder (GUARD, 0x38; Unit::add_guard_order @5e3e40): target ox / whom / uid above, the formation offset
+	// dx / dy (+0x14 / +0x18, -1 = none), the last guard spot guard_x / guard_y (+0x1c / +0x20), idle (+0x24),
+	// retry (+0x28: frames left before the next check).
+	int32_t guard_dx = -1, guard_dy = -1, guard_x = 0, guard_y = 0, guard_idle = 0, guard_retry = 0;
+	// FollowOrder (FOLLOW, 0x2c): the followed object ox / whom / uid above, the original target oxx / whose / uid2
+	// (GroupOrder / TradeOrder fields above) while ox / whom is the ship carrying it.
+	// AttackGroundOrder (ATTACK_GROUND, 0x20; Unit::add_attack_ground_order @5e4290): att_x / att_y in x / y above,
+	// accuracy (+0xc) and attack_unit (+0x10: 0 keep firing, 1 last shot, > 1 fire once).
+	int32_t accuracy = 0, attack_unit = 0;
 };
 
 // UnitOrder virtual predicates (docs/orders-spec.md section 3.3).
@@ -159,6 +177,9 @@ struct Guy {
 	int32_t type = 0x32;  // TypeIndex
 	int32_t x = -0x600, y = -0x600, z = 0;
 	uint32_t angle = 0, last_angle = 0;
+	// Aircraft attitude for drawing (Guy +0x44 roll from Unit::bank_aircraft, pitch from pitch_aircraft), degrees.
+	// Presentation only: never read by the simulation.
+	float roll = 0, pitch = 0;
 	std::array<int32_t, 4> turret_angles{}, des_turret_angles{};
 	int32_t track_dx = 0, track_dy = 0;
 	int32_t des_x = 0, des_y = 0;
@@ -186,6 +207,10 @@ struct Object {
 	const Type* ptype = nullptr;
 	int32_t myhits = 0, damage = 0;
 	int16_t inside_down = -1;
+	// Object::do_launch: the launch counter (+0x41, FRAMES_BETWEEN_LAUNCHES between launches) and the planes being
+	// launched (+0x44; a silo's missiles waiting for its countdown).
+	int8_t launch_count = 0;
+	std::vector<int16_t> launching;
 	// Per-wcoord object list (WData.down/down_who is the head): `down` = next (older) object, `up` = previous.
 	int16_t up = -1, down = -1, down_who = 0;
 	int8_t up_who = 0;
@@ -221,6 +246,10 @@ struct Unit : Object {
 	int16_t mana_burn = 0, spell_time = 0, myspeed = 0, myarmor = 0, attrition = 0, num_queued = 0, cavarch_o = -1,
 	        damage_o = -1;
 	uint16_t cavarch_uid = 0;
+	// The target of the last targeted cast (Unit +0xa2 o, +0xa8 leader, +0xa6 its uid; Group::action_spell / do_cast).
+	int16_t spell_o = -1;
+	uint16_t spell_uid = 0xffff;
+	int8_t spell_who = -1;
 	int8_t cavarch_who = -1, damage_who = 0, form = 0, form_mod = 0, full = 0, waiting = 0;
 	uint8_t recharging = 0, path_recursion = 0, idle = 0;
 	int8_t stance = 0, safe = 0, collide_who = -1, inside_up_who = -1, guy_mark = 0, play = 0;

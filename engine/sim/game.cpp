@@ -124,7 +124,7 @@ void Game::load(const GameFiles& files, const Scenario& s, const Rules& r, uint3
 	base_rules = &r;
 	// ScenarioFuncSet::init: the script state of ScenarioData.
 	scen = ScenarioData();
-	buildings_gather = building_unit_bonus = building_resource_bonus = true;
+	buildings_gather = building_unit_bonus = building_resource_bonus = scen_plunder = true;
 	// World grid with goods, items and buildings (docs/world-spec.md section 3); units are created below through
 	// Objects::init_unit, whose add_to_world / guy placement stamp their footprints.
 	Scenario no_units = s;
@@ -147,6 +147,7 @@ void Game::load(const GameFiles& files, const Scenario& s, const Rules& r, uint3
 	// ScenarioEditor::init_terrain reseeds game_random := GameInfo.seed before the objects (below, after the leaders).
 	rng.reseed(seed);
 	rng.get(0, 0xffff);
+	world_seed = int32_t(s.world_seed);
 	world.sea_map = s.ai_sea_map;  // header: World.sea_map = ai_sea_map (random_personality reads it)
 	this->seed = seed;
 	frame = 0;
@@ -557,6 +558,7 @@ void Game::do_frame() {
 			l.flags &= ~leaderflag::kCalcUnitStats;
 			calc_unit_stats(*this, who);
 		}
+		if ((frame + who) % 32 == 0) leader_check_transport(*this, who);  // (the original runs it on dock / tech events)
 		leader_process_elimination(*this, who);  // 4 (capture-spec 6.6)
 		leader_step_timers(*this, who);          // 5
 		// 6 TODO(frame-spec 4): taunts.

@@ -2,6 +2,11 @@
 // The original's OrderList is a circular list whose execution order is head_node->prev first; here it is a deque in
 // execution order (front() = current order). QUEUE_FIRST is push_front, every other add is push_back.
 #include "sim/orders.hpp"
+#include "sim/guard.hpp"
+#include "sim/patrol.hpp"
+#include "sim/spells.hpp"
+#include "sim/air.hpp"
+#include "sim/garrison.hpp"
 #include "sim/production.hpp"
 
 #include "sim/combat.hpp"
@@ -323,9 +328,12 @@ void work(Game& g, Unit& u) {
 					}
 				}
 			}
-		} else {
-			// TODO(orders-spec 5): unpacked packers cast PACK (651) before moving; packing is not simulated, so they
-			// move as if packed.
+		} else if (cur && (ucoord_of(u.x) != ucoord_of(cur->x) || ucoord_of(u.y) != ucoord_of(cur->y))) {
+			// An unpacked packer casts PACK (651, QUEUE_FIRST) before moving off its UCoord. TODO(orders-spec 5): the
+			// original first drops a 1-path explicit move shorter than the type's +0x240 distance.
+			add_cast_order(g, u, -1, -1, -1, -1, spell::kPack, kQueueFirst, false);
+			cur = update_order(u);
+			type = cur ? cur->type : kOrderNone;
 		}
 	} else if (type != kOrderNone && (u.flags & objflag::kIdling)) {
 		const int32_t t = u.type;
@@ -417,6 +425,22 @@ int32_t do_job(Game& g, Unit& u, OrderType t, Order* o) {
 		return do_build(g, u, *o);  // Unit::do_build @5eebf0 (production-spec 4.1)
 	case kRepair:
 		return do_repair(g, u, *o);  // Unit::do_repair @5ee420 (4.8)
+	case kGarrison:
+		return do_garrison(g, u, *o);  // Unit::do_garrison @5e6b80 (sim/garrison.cpp)
+	case kCastSpell:
+		return do_cast(g, u, *o);  // Unit::do_cast @5ebfe0 (sim/spells.cpp)
+	case kGroupPatrol:
+		return do_patrol(g, u, *o);  // Unit::do_patrol @5f1910 (sim/patrol.cpp)
+	case kGuard:
+		return do_guard(g, u, *o);  // Unit::do_guard @5e5c70 (sim/guard.cpp)
+	case kFollow:
+		return do_follow(g, u, *o);  // Unit::do_follow @5e65d0
+	case kAttackGround:
+		return do_attack_ground(g, u, *o);  // Unit::do_attack_ground @5f1410
+	case kAirPatrol: case kStrafe:
+		return do_air_order(g, u, *o);  // sim/air.cpp
+	case kAirAttackGround:
+		return do_air_attack_ground(g, u, *o);  // Unit::do_air_attack_ground @5ea420 (sim/air.cpp)
 	case kSpecialAnim:
 		// Unit::do_spec_anim: the walk-out order of Unit::come_out is killed in the call that adds it; any other
 		// (none created yet) ends at once too. TODO(anims): timed special animations.
@@ -435,6 +459,10 @@ int32_t do_job(Game& g, Unit& u, OrderType t, Order* o) {
 
 void do_idle(Game& g, Unit& u) {
 	// @60dcd0
+	if (unit_is_plane(u) && u.ptype->mana > 0 && u.who != kGaiaWho) {
+		air_idle(g, u);  // airborne planes without orders head home (sim/air.cpp)
+		return;
+	}
 	const bool march = (u.unit_masks2 & 0x8000) != 0;
 	if (march) u.unit_masks2 &= ~0x8000u;
 	// TODO: heroes keep an ATTACK2 pose (UnitAnimCat of guy 0's animation).

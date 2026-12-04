@@ -1,9 +1,5 @@
-re/decomp/diplo
-Leader::set_diplo
-Leaders::clear
-Leaders::init
-Leader::init
-LeaderData::is_peace
-Leader::treaty_on
-Leader::ally_diplo
-Leader::diplomacy$
+re/decomp/diplo2
+Options::do_declare_war$
+GroupOut::validate_declare
+LeaderData::get_declare_cost
+LeaderData::declare_cost

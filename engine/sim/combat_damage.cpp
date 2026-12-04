@@ -6,8 +6,16 @@
 #include <cstdlib>
 
 #include "sim/ai.hpp"
+#include "sim/air.hpp"
+#include "sim/alarm.hpp"
+#include "sim/garrison.hpp"
+#include "sim/groups.hpp"
 #include "sim/combat_internal.hpp"
+#include "sim/economy.hpp"
+#include "sim/fog.hpp"
 #include "sim/guys.hpp"
+#include "sim/heroes.hpp"
+#include "sim/plunder.hpp"
 #include "sim/orders.hpp"
 #include "sim/production.hpp"
 #include "sim/trig.hpp"
@@ -58,21 +66,94 @@ int32_t raw_max_range(const Game& g, const Type& t) {
 	return t.max_range;
 }
 
+namespace {
+bool near_general(const Game& g, const Unit& u, int32_t type) { return has_general(g, u, 0, type) >= 0; }
+// Obsidian (rare bit 26, leader bytes +0x6da7 / +0x6dcf bit 4), owned or conquered.
+bool has_obsidian(const Game& g, int32_t who) {
+	const Leader& L = g.leaders[size_t(who)];
+	return ((L.rare[3] | L.rare_conquest[3]) & 4) != 0;
+}
+constexpr int32_t kStable = 0x1ac;  // TypeData::where of cavalry
+
+// UnitData::attack @6103c0: the type's attack plus wonder, rare and hero aura terms (x10). (ObjectData::attack's own
+// caravan / Dutch merchant terms: TODO.)
+int32_t unit_attack(const Game& g, const Unit& u) {
+	int32_t a = u.ptype->attack;
+	if (a == 0) return 0;
+	const int32_t who = u.who;
+	if (who < 0 || who >= 8) return a;
+	const Type& t = *u.ptype;
+	if (has_wonder(g, who, 0x211)) a += RON_K(g, "terra_cotta_attack") * 10;  // Terra Cotta Army
+	if (near_general(g, u, 0x164)) a += RON_K(g, "thecitizen_attack_bonus") * 10;
+	if ((t.obj_masks & 0x4000) && has_obsidian(g, who)) a += RON_K(g, "obsidian_archers_attack") * 10;
+	if ((t.obj_masks & 0x400) && has_obsidian(g, who)) a += RON_K(g, "obsidian_archers_attack") * 10;
+	if (t.domain == 2 && has_wonder(g, who, 0x21e)) a = ((RON_K(g, "space_air_attack") + 100) * a) / 100;
+	if (near_general(g, u, 0x166)) {  // ALEXANDER
+		a += RON_K(g, "alexander_attack") * 10;
+		if (unit_is(g, u, 0x84)) a += RON_K(g, "alexander_heavy_inf_attack") * 10;
+	}
+	if (type_is_siege(t) && near_general(g, u, 0x167)) a += RON_K(g, "napoleon_siege_attack") * 10;
+	if (unit_is(g, u, 0xe3) && near_general(g, u, 0x168)) a += RON_K(g, "parmenio_heavy_cav_attack") * 10;
+	if (unit_is(g, u, 0x109) && near_general(g, u, 0x16a)) a += RON_K(g, "ptolemy_siege_attack") * 10;
+	if (unit_is(g, u, 0xbb) && near_general(g, u, 0x16d)) a += RON_K(g, "spitamenes_horse_archer_attack") * 10;
+	if (t.where == kStable && near_general(g, u, 0x175)) a += RON_K(g, "blucher_cav_attack") * 10;
+	if (near_general(g, u, 0x172)) a += RON_K(g, "djezzar_attack") * 10;
+	if (near_general(g, u, 0x16c) && unit_is(g, u, 0x18a)) a += RON_K(g, "memnon_merc_attack") * 10;
+	if (t.where == kStable && near_general(g, u, 0x162)) a += RON_K(g, "themonarch_cav_attack") * 10;
+	return a;
+}
+
+// UnitData::armor @610160: myarmor, plus the rally terms when a hero of the leader covers the unit (or the unit is
+// a hero): general_rally_armor x (general upgrade + 1) and the named heroes' bonuses.
+int32_t unit_armor(const Game& g, const Unit& u) {
+	int32_t a = u.myarmor;
+	const int32_t who = u.who;
+	if (who < 0 || who >= 8) return a;
+	const bool self = u.alive() && (u.ptype->unit_flags2 & utflag2::kHero);
+	if (!self && find_hero(g, u.x, u.y, who, 0, -1, 0) < 0) return a;
+	a += RON_K(g, "general_rally_armor") * (general_upgrade(g, who) + 1);
+	if (near_general(g, u, 0x16a)) a += RON_K(g, "ptolemy_armor");
+	if (near_general(g, u, 0x16b)) a += RON_K(g, "darius_armor");
+	if (near_general(g, u, 0x170)) a += RON_K(g, "wellington_defense");
+	if (u.ptype->where == kStable && near_general(g, u, 0x175)) a += RON_K(g, "blucher_cav_armor");
+	if (unit_is(g, u, 0x18a) && near_general(g, u, 0x16c)) a += RON_K(g, "memnon_merc_armor");
+	if (near_general(g, u, 0x164)) a += RON_K(g, "thecitizen_armor_bonus");
+	if (u.ptype->where == kStable && near_general(g, u, 0x162)) a += RON_K(g, "themonarch_cav_armor");
+	return a;
+}
+}  // namespace
+
 int32_t obj_attack(const Game& g, const Object& ob) {
-	(void)g;
-	// ObjectData::attack @6469f0 = type attack (x10). TODO(combat-spec 5.1): caravan attack tech, Dutch merchants,
-	// Terra Cotta, THECITIZEN, Obsidian archers, Space Program, hero bonuses (units); general in a tower, Obsidian,
-	// Antipater (buildings).
-	return ob.ptype ? ob.ptype->attack : 0;
+	if (ob.is_unit && ob.ptype) return unit_attack(g, static_cast<const Unit&>(ob));
+	// ObjectData::attack @6469f0 = type attack (x10). TODO(combat-spec 5.1): caravan attack tech, Dutch merchants.
+	int32_t a = ob.ptype ? ob.ptype->attack : 0;
+	if (ob.is_unit || !ob.ptype) return a;
+	// BuildData::attack @62e610: towers, forts and cities get +general_building_attack with a general (the tribe's
+	// GENERAL or its graft) inside, Obsidian, and +antipater_garrison_attack_bonus with ANTIPATER (0x169) inside.
+	const Build& b = static_cast<const Build&>(ob);
+	if (!type_is(*b.ptype, 0x1b7) && !type_is(*b.ptype, 0x1bb) && !((b.flags & objflag::kCity) && b.city >= 0)) return a;
+	const int32_t who = b.who;
+	if (who < 0 || who >= 8) return a;
+	const int32_t gen = tribe_can_type(g, who, 54) ? 54 : get_graft(g, who, 54);
+	auto inside = [&](int32_t t, bool strict) {  // ObjectData::count_inside(COUNT_TYPE / COUNT_STRICT_TYPE, t)
+		int32_t o = b.inside_down, w = b.inside_down_who;
+		for (int guard = 0; o >= 0 && guard < 2000; guard++) {
+			const Object* c = g.object(w, o);
+			if (!c) break;
+			if (c->is_unit && c->ptype && (strict ? c->type == t : type_is(*c->ptype, t))) return true;
+			o = c->inside_down, w = c->inside_down_who;
+		}
+		return false;
+	};
+	if (gen >= 0 && inside(gen, false)) a += RON_K(g, "general_building_attack") * 10;
+	if (has_obsidian(g, who)) a += RON_K(g, "obsidian_archers_attack") * 10;
+	if (g.leaders[size_t(who)].num_units[0x169 - kUnits] != 0 && inside(0x169, true))
+		a += RON_K(g, "antipater_garrison_attack_bonus") * 10;
+	return a;
 }
 
 int32_t obj_armor(const Game& g, const Object& ob) {
-	(void)g;
-	if (ob.is_unit) {
-		// UnitData::armor @610160: the cached myarmor (Unit::update_armor @6054c0). TODO: general rally armor and
-		// hero bonuses.
-		return static_cast<const Unit&>(ob).myarmor;
-	}
+	if (ob.is_unit) return unit_armor(g, static_cast<const Unit&>(ob));
 	return ob.ptype ? ob.ptype->armor : 0;  // ObjectData::armor @647db0 (Wall/Build bonuses: TODO)
 }
 
@@ -115,8 +196,7 @@ int32_t obj_hits_left(const Game& g, const Object& ob) {
 }
 
 int32_t unit_recharge(const Game& g, const Unit& u, int32_t* sup) {
-	// @60fdf0. TODO(combat-spec 4.3.12): in_supply needs territory (W-cell owner) and Supplies; with no territory
-	// every ground siege unit counts as unsupplied unless the cell is its own (WData.who == who).
+	// @60fdf0; UnitData::in_supply @609ef0: not ground, or its own W cell, or a supply wagon in range.
 	if (sup) *sup = -1;
 	const int32_t r = u.ptype->recharge;
 	if (!type_is_siege(*u.ptype)) return r;
@@ -124,6 +204,11 @@ int32_t unit_recharge(const Game& g, const Unit& u, int32_t* sup) {
 	if (!supplied) {
 		const int32_t wx = wcoord_of(u.x), wy = wcoord_of(u.y);
 		supplied = g.world.in_w(wx, wy) && g.world.w(wx, wy).who == u.who;
+		if (!supplied) {
+			const int32_t s = find_supply(g, u.x, u.y, u.who);
+			supplied = s >= 0;
+			if (sup) *sup = s;
+		}
 	}
 	if ((!RON_K(g, "artillery_under_attack_fires_slowly") || !(u.unit_masks2 & umask2::kUnderAttack)) && supplied)
 		return r;
@@ -405,6 +490,102 @@ int32_t get_damage(Game& g, const Object& att, int32_t ox, int32_t whom, uint32_
 
 // ---------------------------------------------------------------- do_damage
 
+namespace {
+
+// The warning stamps of Object::do_damage @64a480 (combat-spec 5.3) for a hit by `att` (another player) on `t` of
+// `whom`; q = the damage in hit points * 16 (local_28). Every stamp is walked LeaderData / CityData; the messages and
+// sounds they gate are presentation, logged as GameEvent kind 9 (value = translated string index) for the front end.
+// TODO(combat-spec 5.3): the CtW hero "in danger" branch (2683, console-only stamp) and Armies::emergency for AI owners
+// (local_30) are not done.
+void attack_stamps(Game& g, const Object& att, const Object& t, int32_t whom, int32_t q) {
+	const int32_t a = att.who;
+	Leader& V = g.leaders[size_t(whom)];
+	const int32_t f = g.frame;
+	auto warn = [&](int32_t msg, int32_t city) {
+		GameEvent e;
+		e.frame = f, e.kind = 9, e.who = whom, e.other = a, e.value = msg, e.x = t.x, e.y = t.y, e.city = city;
+		g.events.push_back(e);
+	};
+	const bool siege_vs_build = att.ptype && type_is_siege(*att.ptype) && !t.is_unit;  // local_14
+	bool capital = false;                                                                 // local_34
+	const Build* city_b = nullptr;  // the building whose city is hit (LAB_0064ab2c)
+	if ((t.flags & objflag::kValid) && !t.is_unit && (t.flags & objflag::kActive)) {
+		if (!siege_vs_build) {
+			// ObjectTypeData::is_defense (fort or tower) or a city centre: hits / 10, else hits / 4.
+			const bool defense = t.ptype && (type_is(*t.ptype, ptype::kFortX) || type_is(*t.ptype, ptype::kTower));
+			const int32_t thr = (!defense && !(t.flags & objflag::kCity)) ? obj_hits(g, t) / 4 : obj_hits(g, t) / 10;
+			if (t.damage + q >= thr) capital = true;
+		} else {
+			capital = true;
+		}
+		city_b = as_build(&t);
+	} else if (const Unit* tu = as_unit(&t)) {
+		if (is_worker_type(tu->type)) {
+			// A citizen working on (TargetOrder) an active building of its owner in a city.
+			if (const Order* o = get_action(*tu); o && o->ox >= 0 && o->whom == whom) {
+				const Object* b = obj_at(g, o->ox, o->whom);
+				if (b && is_build_active(*b) && as_build(b)->city >= 0) city_b = as_build(b);
+			}
+		}
+	}
+	if (city_b && city_b->city >= 0 && size_t(city_b->city) < g.cities[size_t(whom)].size()) {
+		City& C = g.cities[size_t(whom)][size_t(city_b->city)];
+		const int32_t ci = city_b->city;
+		if (!(C.city_flags & cityflag::kCapital)) {
+			if (!capital) goto raid;
+			if (f - C.attack_stamp > 300) {
+				warn(2686, ci);
+				V.raid_stamp[size_t(a)] = V.attack_stamp[size_t(a)] = f;
+			}
+			C.attack_stamp = C.raid_stamp = f;
+			if (f - V.ally_stamp[size_t(a)] > 300) {
+				warn(2687, ci);
+				V.ally_stamp[size_t(a)] = f;
+			}
+		} else if (!capital) {
+		raid:
+			if (f - C.raid_stamp > 300) {
+				warn(2688, ci);
+				V.raid_stamp[size_t(a)] = V.attack_stamp[size_t(a)] = f;
+			}
+			C.raid_stamp = f;
+		} else {
+			if (f - V.capital_stamp[size_t(a)] > 300) {
+				warn(2684, ci);
+				V.attack_stamp[size_t(a)] = V.raid_stamp[size_t(a)] = V.capital_stamp[size_t(a)] = f;
+			}
+			if (f - V.ally_stamp[size_t(a)] > 300) {
+				warn(2685, ci);
+				V.ally_stamp[size_t(a)] = f;
+			}
+		}
+	}
+	// The territory owner of the target's W cell.
+	const World& w = g.world;
+	const int32_t wx = wcoord_of(t.x), wy = wcoord_of(t.y);
+	const int32_t owner = w.in_w(wx, wy) ? w.w(wx, wy).who : -1;
+	if (owner == whom) {
+		const Unit* tu = as_unit(&t);
+		const bool raidish = !((t.is_unit || capital) && !(tu && is_worker_type(tu->type)) &&
+		                       !(tu && tu->ptype && (tu->ptype->unit_flags2 & utflag2::kCaravan)) && !(tu && unit_is_merchant(*tu)));
+		if (raidish) {
+			if (f - V.raid_stamp[size_t(a)] > 300) {
+				warn(2689, -1);
+				V.raid_stamp[size_t(a)] = f;
+			}
+			return;
+		}
+	}
+	if (f - V.attack_stamp[size_t(a)] > 300) {
+		// A scout hit outside its owner's territory: 2690, else 2691 (TODO(spec): the tribe-specific scout type of
+		// tribe_can_type(types[69]) is taken as type 69).
+		warn((t.type == 69 && owner != whom) ? 2690 : 2691, -1);
+		V.attack_stamp[size_t(a)] = f;
+	}
+}
+
+}  // namespace
+
 void do_damage(Game& g, Object& att, int32_t ox, int32_t whom, uint32_t angle, int32_t guys, int32_t ammo,
                int32_t mult, bool splash, bool no_react) {
 	// @64a480
@@ -448,8 +629,7 @@ void do_damage(Game& g, Object& att, int32_t ox, int32_t whom, uint32_t angle, i
 	if (att.who != t.who && att.who >= 0 && att.who < 8 && t.who >= 0 && t.who < 8) {
 		g.leaders[size_t(att.who)].treaty(t.who) |= 2;
 		g.leaders[size_t(t.who)].treaty(att.who) |= 2;
-		// TODO(combat-spec 5.3): attack / raid / capital / ally stamps with their 300-frame throttles, city stamps,
-		// Armies::emergency for AI owners.
+		attack_stamps(g, att, t, whom, q);
 	}
 	const bool tgt_was_active_build = is_build_active(t);
 	// local_70: an active city not yet reduced before this hit (the "last reduced" stamp is not throttled then).
@@ -471,7 +651,9 @@ void do_damage(Game& g, Object& att, int32_t ox, int32_t whom, uint32_t angle, i
 				L.score_combat -= kv / 5;
 				if (L.score_combat < 0) L.score_combat = 0;
 			}
-			// TODO(economy): Build::plunder(att.who) when not allied, not splash and the attacker is not an aircraft.
+			// Build::plunder by the attacker: not an aircraft, not a splash hit, not an ally (Object::do_damage @64a6..).
+			if (att.ptype->domain != kDomainAir && !splash && !is_ally(g, att.who, whom) && !t.is_unit)
+				build_plunder(g, static_cast<Build&>(t), att.who);
 			const int16_t k = tgt_was_active_build ? 5 : 2;
 			L.kills_current_frame = int16_t(L.kills_current_frame + k);
 		}
@@ -481,6 +663,8 @@ void do_damage(Game& g, Object& att, int32_t ox, int32_t whom, uint32_t angle, i
 		}
 		return;
 	}
+	// Object::do_damage @64a6b6: a hit base scrambles a fighter over a (non-missile) attacker.
+	if (!has_objmask(att, objmask::kMissile) && att.alive()) attempt_launch(g, t, att.x, att.y);
 	// TODO(combat-spec 5.3): flamethrower ejection / entrenchment removal, Sunka Wakan, garrison ejection by fire
 	// rafts and aircraft.
 	if (t.is_unit) return;
@@ -579,11 +763,24 @@ int32_t take_damage(Game& g, Object& tgt, int32_t hp, int32_t frac, int32_t deat
 			}
 			if (mark) b.build_masks |= 0x30;
 			// The building's city: UNDER_ATTACK | ATTACKING | EVER_ATTACKED (stops the city's healing, capture-spec 2.5).
-			if (b.city >= 0 && tgt.who >= 0 && tgt.who < 8 && size_t(b.city) < g.cities[size_t(tgt.who)].size())
-				g.cities[size_t(tgt.who)][size_t(b.city)].city_flags |= 0xe;
-			// TODO(garrison): the AI alarm (Group::action_alarm of the city for cities and garrison types).
+			if (b.city >= 0 && tgt.who >= 0 && tgt.who < 8 && size_t(b.city) < g.cities[size_t(tgt.who)].size()) {
+				City& c = g.cities[size_t(tgt.who)][size_t(b.city)];
+				c.city_flags |= 0xe;
+				// The AI alarm (@6523..): a computer owner above the easiest levels sounds the city's alarm when a
+				// gather building (BuildType vslot 0x90) or the city itself is hit, unless it is already sounding.
+				const Leader& L = g.leaders[size_t(tgt.who)];
+				if (!(L.flags & leaderflag::kHuman) && !(L.flags2 & 8) && get_diff(g, tgt.who) > 1 &&
+				    (is_gather_type(*b.ptype) || (b.flags & objflag::kCity)) && !(c.city_flags & cityflag::kAlarm)) {
+					Group tmp;
+					group_clear(tmp, -1);
+					group_add(g, tmp, c.o, c.who, 0, 0);
+					const int32_t gi = groups_push_group(g, tgt.who, tmp, 1);
+					if (gi >= 0) group_action_alarm(g, g.groups.g[size_t(gi)]);
+				}
+			}
 		}
-		// TODO(garrison): eject_contents when destroyed.
+		// Destroyed: the occupants come out (deferred: Build::process_ejection, one a frame, also after death).
+		if (obj_hits(g, b) <= b.damage && !carries_air(g, b)) object_eject_contents(g, b, 1, -1, 1);
 		if ((b.flags & objflag::kCity) && (b.flags & objflag::kActive)) {
 			if (b.damage >= obj_hits(g, b)) {
 				b.flags |= objflag::kNewThink;
@@ -599,7 +796,13 @@ int32_t take_damage(Game& g, Object& tgt, int32_t hp, int32_t frac, int32_t deat
 		if (!quiet) set_in_danger(g, *tu, false);
 		const int32_t u = tu->ptype->uber_size;
 		if (u > 1) thr = (tu->o_up < 0 && unit_curr_uber_size(g, *tu) == 1) ? thr - (u - 1) * thr / u : thr / u;
-		// TODO(combat-spec 5.4): Aztec damage mask (tribe bonus 0).
+		// Aztec damage mask (@6532d..): an Aztec foot / mounted attacker marks the captain, so a disband still
+		// pays the slay bonus (Object::disband).
+		if (att && att->is_unit && att_who >= 0 && has_tribe_bonus(g, att_who, 0)) {
+			const int32_t w = att->ptype->where;
+			if (w == 0x1ab || w == 0x1ac || w == 0x1b0)
+				if (Unit* c = g.unit(tu->who, obj_captain(g, *tu))) c->unit_masks |= umask::kAztecDamage;
+		}
 	}
 	if (tgt.damage < thr) {
 		if (Object* cap = g.object(tgt.who, obj_captain(g, tgt))) cap->flags |= objflag::kNewThink;
@@ -648,7 +851,26 @@ int32_t take_damage(Game& g, Object& tgt, int32_t hp, int32_t frac, int32_t deat
 						L.score_combat -= kv / 5;
 						if (L.score_combat < 0) L.score_combat = 0;
 					}
-					// TODO(economy): Unit::plunder (Aztec / Despot / Inca branches; draws game_random).
+					// Object::take_damage @6532..: Unit::plunder for the killer (not a splash kill, not an ally): Aztec
+					// melee / mounted / ... attackers (where 0x1ab / 0x1ac / 0x1b0) always; else caravans, generals
+					// and supply wagons, or a kill near the killer's THEDESPOT / SPITAMENES.
+					const Object* ka = obj_at(g, att_o, att_who);
+					if (ka && ka->alive() && !splash && !is_ally(g, victim->who, att_who)) {
+						const int32_t w = ka->ptype ? ka->ptype->where : -1;
+						const bool az = has_tribe_bonus(g, att_who, 0) && (w == 0x1ab || w == 0x1ac || w == 0x1b0);
+						if (az) {
+							unit_plunder(g, *tu, att_o, att_who, true, false);
+						} else if (type_is(*victim->ptype, 0x3b) || type_is(*victim->ptype, 0x36) || type_is(*victim->ptype, 0x3f)) {
+							unit_plunder(g, *tu, att_o, att_who, false, false);
+						} else if (RON_K(g, "thedespot_unit_plunder") != 0 &&
+						           ((L.num_units[0x160 - kUnits] && find_hero(g, tgt.x, tgt.y, att_who, 0, 0x160, 0) >= 0) ||
+						            (L.num_units[0x16d - kUnits] && find_hero(g, tgt.x, tgt.y, att_who, 0, 0x16d, 0) >= 0))) {
+							unit_plunder(g, *tu, att_o, att_who, false, true);
+						}
+					}
+					// Inca: the victim's owner gets part of its cost back.
+					if (!is_ally(g, victim->who, att_who) && RON_K(g, "inca_refund") != 0 && has_tribe_bonus(g, victim->who, 2))
+						unit_plunder(g, *tu, tu->o, tu->who, false, false);
 				}
 			}
 		}

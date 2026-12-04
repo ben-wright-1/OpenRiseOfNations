@@ -21,6 +21,7 @@
 
 #include "assets/files.hpp"
 #include "assets/scenario.hpp"
+#include "sim/nuke.hpp"
 #include "sim/ai_types.hpp"
 #include "sim/anims.hpp"
 #include "sim/compass.hpp"
@@ -44,6 +45,7 @@ struct Leader {
 	uint32_t flags = 0, flags2 = 0;
 	int32_t tribe = 0, color = 0, age = 0;
 	std::string name;
+	float plunder_scale = -1.0f;  // +0x914: set_plunder_scale (< 0 = not set; Unit / Build::plunder multiply by it)
 	// LeaderOptions: default stances per stance type (Unit::init reads them).
 	int8_t combat_stance = 0, worker_stance = 0;
 	uint32_t options_flags = 0;  // leader_options +0x1c (caster/packer defaults, transport bit 2)
@@ -82,10 +84,13 @@ struct Leader {
 	// Combat statistics and stamps (walked LeaderData; combat-spec 5.3, 5.4, 6.4). score_combat +0x44,
 	// units_killed +0x80c, units_lost +0x810, buildings_razed +0x818, buildings_lost +0x81c, frame_attacked +0xa40,
 	// deaths/kills/hits_current_frame +0xa58/+0xa5a/+0xa5c, retarget_budget +0x9f4 (zeroed every frame).
+	int32_t bribes = 0;  // +0x8f4: units bribed (cast_bribe)
 	int32_t score_combat = 0, units_killed = 0, units_lost = 0, buildings_razed = 0, buildings_lost = 0;
 	int32_t frame_attacked = 0, retarget_budget = 0;
 	int16_t deaths_current_frame = 0, kills_current_frame = 0, hits_current_frame = 0;
-	std::array<int32_t, 8> attack_stamp{}, raid_stamp{};
+	// Per attacking player (combat-spec 5.3, Object::do_damage @64a480): attack_stamp +0xf4, raid_stamp +0x114,
+	// capital_stamp +0x134, ally_stamp +0x154, each set with a 300-frame throttle.
+	std::array<int32_t, 8> attack_stamp{}, raid_stamp{}, capital_stamp{}, ally_stamp{};
 
 	// ---- production (docs/production-spec.md section 11; plain values, the original keeps the LeaderDataEncrypt
 	// fields XORed). `age` above is LeaderDataEncrypt.ages (the number of age techs gained); `science` mirrors epoch[3].
@@ -107,6 +112,10 @@ struct Leader {
 	int32_t barracks_queued = 0, stable_queued = 0, factory_queued = 0, combat_queued = 0, dock_queued = 0,
 	        air_queued = 0;
 	int32_t peasants = 0, scholars = 0, scouts = 0, scholar_militia = 0;
+	// +0xa28..+0xa34: captains inside a building (Object::insert_inside / remove_from_inside): citizens, stable
+	// units (where 0x1ac), special units (UnitData::is_special), barracks units (where 0x1ab). The Lakota and
+	// American gather bonuses leave them out.
+	int32_t garr_peasants = 0, garr_stable = 0, garr_special = 0, garr_barracks = 0;
 	uint8_t ages_queued = 0, epochs_queued = 0;  // +0x67f4 / +0x67f5
 	int32_t tech_frame = 0;                        // +0x7c4
 	std::array<int32_t, 4> tech_cat_frame{};       // +0x7c8
@@ -127,7 +136,8 @@ struct Leader {
 	        forts_built = 0, defense = 0;
 	std::array<int32_t, 6> gather_slots{}, gather_slots_high{};  // +0x8a4 / +0x8d4
 	int32_t attrition_stamp3 = 0, disable_building_attrition = 0, repair_stamp = 0;
-	int32_t take_att_disabled = 0;  // +0x7fc (disable_take_attrition; read by unit attrition, TODO(frame-spec 9))
+	int32_t give_att_disabled = 0;  // +0x7f8 (disable_give_attrition: this leader's territory causes no attrition)
+	int32_t take_att_disabled = 0;  // +0x7fc (disable_take_attrition: this leader's units take no attrition)
 	int32_t neutral_attrition = 0;  // +0x800 (set_neutral_attrition; attrition in neutral territory)
 	int32_t nukes_used = 0, nukes_launched = 0, missiles_used = 0;
 	int32_t handicap = 0, difficulty = 0;  // +0x4c / +0x50 (scenario file values; difficulty = multi_diff)
@@ -176,6 +186,8 @@ struct Leader {
 	// Records of this leader (OilWells / Caravans lists, economy-spec 6.1, 7.4): slot -> object o (-1 free).
 	std::vector<int16_t> oil_wells;  // OilWell.o per slot; the mark is the vector size
 	int32_t caravan_mark = 0;
+	int32_t hero_mark = 0;  // +0x420: Heroes list high-water mark (sim/heroes.hpp)
+	int32_t supply_mark = 0;  // +0x434: Supplies list high-water mark (sim/heroes.hpp)
 
 	// ---- the computer opponent (docs/ai-spec.md; sim/ai.hpp). Census fields shared with production / economy
 	// (active, control, pop, peasants, scholars, scouts, caras, defense, reg_cities, gather_slots ...) are above.
@@ -261,7 +273,7 @@ struct City {
 	std::array<uint8_t, 3> space{};  // +0x69: free building squares of size 2..4 (AI census)
 	std::array<uint8_t, 6> ter{};
 	std::vector<std::array<int16_t, 2>> vans;  // CaravanLink {cara, who} (Array, capacity 10)
-	std::string name;           // file-only
+	std::string name;           // from the file, else City::generate_name (cities.cpp); not walked
 	bool valid() const { return (city_flags & cityflag::kValid) != 0; }
 };
 struct Fort {
@@ -378,6 +390,26 @@ struct CaravanRec {
 	int8_t who = -1;
 };
 
+// An active spell on a caster (ActiveSpell, 12 bytes; Caster's Array<ActiveSpell>): type, start frame, end frame.
+struct ActiveSpell {
+	int32_t type = -1, start = 0, frame = 0;
+};
+// A hero's record (Hero = Caster + HeroData, 0x30; heroes-spec 1): the unit o, its leader, the in-use flag (+0x28 bit 1)
+// and the spells running on it.
+struct HeroRec {
+	int16_t hero = -1, o = -1;  // +0x24 slot, +0x26 unit
+	uint8_t flags = 0;          // +0x28: 1 in use
+	int8_t who = -1;            // +0x29
+	std::vector<ActiveSpell> spells;
+};
+
+// A supply wagon's record (Supply = SupplyData, 0x10): slot +0, unit o +2, in-use flag +4 bit 1, leader +5.
+struct SupplyRec {
+	int16_t slot = -1, o = -1;
+	uint8_t flags = 0;
+	int8_t who = -1;
+};
+
 // Terrain heights for z (TerrainOut height grid, (4xs+1) x (4ys+1) floats).
 struct Heights {
 	int32_t vxs = 0, vys = 0;
@@ -390,11 +422,29 @@ struct Heights {
 // captured (who = new owner, other = old owner, o / o2 = old / new city object, value = new city index, goods = plunder
 // paid to the captor, goods2 = to the victim, n_* = buildings / units handled), 2 leader defeated (who, other = the
 // conqueror or -1, value = defeat type), 3 victory (who, value = victory type), 4 game over, 5 capital lost (who, other =
-// holder), 6 capital recaptured (who), 7 building captured (who = new owner, other = old owner, o / o2).
+// holder), 6 capital recaptured (who), 7 building captured (who = new owner, other = old owner, o / o2), 8 tech gained with
+// notification (Leader::gain_tech param_4: who, value = the type; the front end turns it into MessageWin lines), 9 attack
+// warning (Object::do_damage stamps: who = victim, other = attacker, value = translated string index 2684..2691,
+// x / y = the target's position, city = the victim's city index or -1), 10 leaders met (LeaderOut::say_meet: who met other),
+// 11 diplomacy changed (Leader::set_diplo: who, other, value = new state 0 war / 1 peace / 2 alliance, o = old state),
+// 12 a team mate follows a diplomacy change (Leader::ally_diplo: who, other, value = new state), 13 exploration
+// (Unit::explore_goody: who, value = good, o = amount, x / y), 14 attrition warning (Unit::suffer_attrition: who,
+// value = translated string offset), 15 planes crash without a landing place (Unit::check_fuel: who), 16 city
+// assimilated (City::assimilate: who, value = city), 17 city grew (City::check_upgrade: who, value = city, o = the new
+// city type), 18 caravan arrival (City::new_caravan: who, value = city, o = amount, o2 = good), 19 order feedback
+// (MessageWin::add_feedback / add_message in RED + S_INVALID_ORDER for the console player: who, value = translated
+// string offset, x / y = the order's point or -1), 22 building notice (Build::activate: who, value = 1 city founded /
+// 2 capital moved / 3 wonder finished / 4 wonder captured / 5 wonder abandoned (who = the loser) / 6 capital timer
+// stopped, o = the type, city, x / y), 23 unit(s) created (Build::train: who, value = the type, x / y), 24 production
+// limit, once a game per leader (Build::do_queue: who, value = 0 population / 1 caravans, o = 1 when the pop cap is
+// under the game's limit, x / y), 25 nuclear weapons research started (Build::do_queue: who), 28 city alarm sound
+// (Group::action_alarm, once per command: who, value = 1 S_SOUND_ALARM / 0 S_ALL_CLEAR, played for the console player).
 struct GameEvent {
 	int32_t frame = 0, kind = 0, who = -1, other = -1, o = -1, o2 = -1, value = 0;
+	int32_t x = -1, y = -1, city = -1;
 	std::array<int32_t, 6> goods{}, goods2{};
 	int32_t n_swapped = 0, n_closed = 0, n_disbanded = 0, n_units = 0;
+	std::string text;  // 41 chat
 };
 
 // ---------------------------------------------------------------- the game
@@ -491,16 +541,24 @@ public:
 	// ScenarioData::buildings_gather: scenario buildings and cities produce (buildings_gather_disable / _enable;
 	// ScenarioFuncSet::init sets it).
 	bool buildings_gather = true;
+	bool scen_plunder = true;  // ScenarioData::plunder (plunder_disable / _enable; off = no plunder in scenarios)
 	std::array<std::vector<CaravanRec>, 8> caravans{};  // caravans.lists[who]
+	std::array<std::vector<HeroRec>, 8> heroes{};       // heroes.lists[who] (sim/heroes.hpp)
+	std::array<std::vector<SupplyRec>, 8> supplies{};   // supplies.lists[who] (sim/heroes.hpp)
 	int32_t queue_fail = 0;             // BuildData::queue_fail (static, walked)
 	int32_t check_borders_budget = 0;   // GameDaemon.borders (per-frame territory budget counter)
+	int32_t world_seed = 0;             // WorldData.seed (scenario header h[0x38]; City::generate_name)
 	int32_t armageddon = 0;             // Game.armageddon (nukes left before Armageddon; ARMAGEDDON_BONUS -2)
 	// Game over (semaphore byte0 & 0x40, set by Game::check_victory): TurnControl stops stepping the simulation, so
 	// Game::do_frame returns at once. victory_checked = semaphore byte2 & 0x40. musical_chairs = Game.musical_chairs
 	// (frame of the last defeat / chairs elimination). docs/capture-spec.md 7.
 	bool game_over = false, victory_checked = false;
 	int32_t musical_chairs = 0;
+	std::vector<NukeBlast> nukes;   // nuclear blasts in progress (sim/nuke.hpp)
 	std::vector<GameEvent> events;  // tool log (see GameEvent); not simulation state
+	// GameInfo player flags 0x800 / 0x400 as presentation flags: the once-a-game population / caravan limit lines (event 24).
+	uint8_t pop_warned = 0, caravan_warned = 0;
+	uint8_t attrition_warned = 0;   // Leader +0x1f8 as a presentation flag: the once-a-game attrition warning (event 14)
 	std::vector<PlacedRange> mountains; // MountainsData (placed ranges, scenario order)
 	// ---- the computer opponent (sim/ai.hpp)
 	std::array<std::array<Army, 16>, 8> armies{};  // Armies.lists[who]: 16 slots per player (Armies::init)
@@ -574,6 +632,13 @@ void objects_inc_time(Game& g);
 void unit_process(Game& g, Unit& u);
 // Types: ObjectTypeData::is (non-strict / strict) on a unit.
 bool unit_is(const Game& g, const Unit& u, int32_t t, bool strict = false);
+// Transports (objects.cpp): TransportType, the leader level, and Leader::check_transport.
+constexpr int32_t kTransportScout = 1, kTransportMilitary = 2, kTransportCivilian = 3;
+int32_t unit_transport_type(const Unit& u);
+bool unit_can_ever_transport(const Game& g, const Unit& u);
+int32_t leader_transport_level(const Leader& l);
+void unit_init_transport(const Game& g, Unit& u);
+void leader_check_transport(Game& g, int32_t who);
 // UnitData::can_transport @0046f960
 bool unit_can_transport(const Unit& u);
 // UnitData::invalid_loc @607c30 for this unit (builds the passability Mover: top path flag 4 forces transp).
@@ -591,6 +656,20 @@ bool unit_is_modern_infantry(const Game& g, const Unit& u);
 // 0), on the diplos table loaded from the scenario (chunk 41) over Leader::init's defaults.
 bool is_ally(const Game& g, int32_t a, int32_t b);
 bool is_enemy(const Game& g, int32_t a, int32_t b);
+// Event 19: an order's RED feedback line for player `who` (translated string offset `str`), shown by the front end
+// with S_INVALID_ORDER when `who` is the local player.
+inline void order_feedback(Game& g, int32_t who, int32_t str, int32_t x = -1, int32_t y = -1) {
+	GameEvent e;
+	e.frame = g.frame, e.kind = 19, e.who = who, e.value = str, e.x = x, e.y = y;
+	g.events.push_back(e);
+}
+// A presentation event (see GameEvent) with the common fields.
+inline void game_notice(Game& g, int32_t kind, int32_t who, int32_t value, int32_t o = -1, int32_t x = -1, int32_t y = -1,
+                        int32_t city = -1) {
+	GameEvent e;
+	e.frame = g.frame, e.kind = kind, e.who = who, e.value = value, e.o = o, e.x = x, e.y = y, e.city = city;
+	g.events.push_back(e);
+}
 // LeaderData::is_team @6ebd30 as Leader::init calls it (frame 0): self, or the same lobby team 0..3.
 bool is_team(const Game& g, int32_t a, int32_t b);
 
