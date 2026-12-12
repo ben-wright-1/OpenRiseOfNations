@@ -74,6 +74,7 @@ The engine never modifies these files.
 |---|---|
 | Select | Left-click; drag a box (Shift adds, Ctrl/⌘ toggles, double-click selects all of that type on screen) |
 | Move, attack, set rally point | Right-click |
+| Assign workers | Select citizens and right-click your resource building, construction site or damaged building. Send scholars to a university the same way. |
 | Scroll | Move the mouse to the screen edge, use the arrow keys, two-finger scroll, or right-drag |
 | Zoom | Mouse wheel / pinch, or `+` / `-` |
 | Control groups | Ctrl+0…9 to store, 0…9 to recall (twice to centre) |

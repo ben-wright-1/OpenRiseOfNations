@@ -37,7 +37,7 @@
 //   native folder picker asks only when none is found.
 //
 // Controls (docs/ui-spec.md 4): click select (Shift adds, Ctrl/Cmd toggles, double click = same type on screen), drag a
-//           box (units before buildings, 128 max); right-click: move / attack / rally point; minimap: click or drag to
+//           box (units before buildings, 128 max); right-click: move / attack / work / rally point; minimap: click or drag to
 //           look, right-click to order; Ctrl+0..9 stores a control group (no selection: a camera bookmark), 0..9 recalls,
 //           twice centres; edge scrolling (2 px), mouse wheel / pinch zoom toward the cursor, trackpad scroll pans;
 //           arrows scroll   + - zoom level   P pause   F fog   B bloom   H HUD   Esc cancel / clear / game menu   F10 game menu
@@ -84,6 +84,7 @@
 #include "render/terrain_mesh.hpp"
 #include "sim/anim_assets.hpp"
 #include "sim/commands.hpp"
+#include "sim/economy.hpp"
 #include "sim/game.hpp"
 #include "sim/rules.hpp"
 #include "sim/rules_xml.hpp"
@@ -318,6 +319,11 @@ struct PlacedUnit {
 	int graphic = -1;
 	float x = 0, y = 0, angle_deg = 0;
 	int team = 1;
+};
+
+struct WorkerAction {
+	ron::sim::OrderType order = ron::sim::kOrderNone;
+	int cursor = ron::kCursorMain;
 };
 
 struct PlacedBuilding {
@@ -3014,6 +3020,57 @@ static hud::Resources hud_resources(const ron::sim::Game* g, int who) {
 	return kind;
 }
 
+// Console::execute_at_cursor (ui-spec 4, production-spec 4.8). Preview and click use the same
+// decision. Only the local player's workers and buildings participate in these context orders.
+- (WorkerAction)workerActionFor:(int)who building:(int)o modifiers:(NSEventModifierFlags)m {
+	using namespace ron::sim;
+	if (who != [self localPlayer]) return {};
+	if ((m & NSEventModifierFlagControl) && (m & NSEventModifierFlagOption)) return {};  // plain move
+	const Build* b = _game->build(who, o);
+	if (!b || !b->alive()) return {};
+	bool citizen = false, scholar = false;
+	for (const auto& [owner, slot] : _selected) {
+		if (owner != who) continue;
+		const Unit* u = _game->unit(owner, slot);
+		if (!u || !u->alive() || !u->on_map()) continue;
+		if (u->type == ptype::kPeasants || u->type == ptype::kPeasantsKorean) citizen = true;
+		if (u->type == ptype::kScholars || u->type == ptype::kScholarsKorean) scholar = true;
+	}
+	if (!(b->flags & objflag::kActive)) return citizen ? WorkerAction{kBuildAt, ron::kCursorBuild} : WorkerAction{};
+	const int good = building_good(b->type);
+	if (good >= 0 && (b->type == ptype::kUniversity ? scholar : citizen) &&
+	    build_num_gatherers(*_game, *b, false, false) < b->gather_max && type_avail(*_game, who, good, 1)) {
+		switch (good) {
+		case 0: return {kGather, ron::kCursorGatherFood};
+		case 1: return {kGather, ron::kCursorGatherTimber};
+		case 3: return {kGather, ron::kCursorGatherKnowledge};
+		case 4: return {kGather, ron::kCursorGatherMetal};
+		case 5: return {kGather, ron::kCursorGatherOil};
+		}
+	}
+	if (!citizen || !b->damage) return {};
+	const auto& world = _game->world;
+	const int wx = wcoord_of(b->x), wy = wcoord_of(b->y);
+	const int owner = world.in_w(wx, wy) ? world.w(wx, wy).who : -1;
+	if (owner >= 0 && !is_ally(*_game, who, owner)) return {};
+	return {kRepair, ron::kCursorRepair};
+}
+
+- (BOOL)commandWorkerAt:(CGPoint)p modifiers:(NSEventModifierFlags)m {
+	using namespace ron::sim;
+	int32_t who = -1, o = -1, type = -1;
+	if ([self pickAt:p who:who o:o type:type] != 2) return NO;
+	const OrderType order = [self workerActionFor:who building:o modifiers:m].order;
+	if (order == kOrderNone) return NO;
+	const QueuePos q = (m & NSEventModifierFlagShift) ? kQueueLast : (m & NSEventModifierFlagOption) ? kQueueFirst : kQueueNew;
+	const auto objs = [self ownSelectedUnits];
+	[self issueAs:who block:^bool {
+		if (order == kGather) return _cm.issue_gather(*_game, objs, o, q);
+		return _cm.issue_swarm_around(*_game, objs, o, who, order, q);
+	}];
+	return YES;
+}
+
 // Console::left_click: no modifier selects only the object, Shift adds, Ctrl toggles; a double click selects every
 // on-screen object of the same owner and type (Shift keeps the old selection). Units and buildings never mix.
 - (void)clickSelectAt:(CGPoint)p modifiers:(NSEventModifierFlags)m double:(BOOL)dbl {
@@ -3163,7 +3220,7 @@ static hud::Resources hud_resources(const ron::sim::Game* g, int who) {
 			if (_placeType >= 0 || _targeting >= 0) {
 				_placeType = -1, _targeting = -1;  // a right click cancels a pending placement or target
 			} else if (!_selected.empty()) {
-				[self commandMoveAt:[self toDrawable:p]];
+				if (![self commandWorkerAt:p modifiers:m]) [self commandMoveAt:[self toDrawable:p]];
 			} else if (!_selectedBuilds.empty()) {
 				const simd_float2 g = [self groundAt:[self toDrawable:p]];
 				[self orderAtWorldX:g.x y:g.y modifiers:m];
@@ -3787,8 +3844,7 @@ static int vk_of(NSEvent* e) {
 	return _cursors[cid] = ron_game_cursor(*_files, cid);
 }
 
-// The context cursor (Console::execute_at_cursor preview): Move To while targeting, Attack over an enemy with own units
-// selected, else Main.
+// The context cursor (Console::execute_at_cursor preview).
 - (NSCursor*)cursorAt:(CGPoint)p {
 	int cid = ron::kCursorMain;
 	if (!([self hudVisible] && _hud.captures(int(p.x), int(p.y))) && _game) {
@@ -3797,7 +3853,9 @@ static int vk_of(NSEvent* e) {
 		} else if (!_selected.empty() && _placeType < 0) {
 			int32_t who = -1, o = -1, type = -1;
 			const int me = [self localPlayer];
-			if ([self pickAt:p who:who o:o type:type] && who != me && ron::sim::is_enemy(*_game, me, who)) cid = ron::kCursorAttack;
+			const int kind = [self pickAt:p who:who o:o type:type];
+			if (kind && who != me && ron::sim::is_enemy(*_game, me, who)) cid = ron::kCursorAttack;
+			else if (kind == 2) cid = [self workerActionFor:who building:o modifiers:NSEvent.modifierFlags].cursor;
 		}
 	}
 	return [self cursorWithId:cid];
